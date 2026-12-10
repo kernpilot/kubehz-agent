@@ -64,10 +64,10 @@ type Healing struct {
 	// requires BOTH this and Execution.Healing — defense in depth against a
 	// half-updated server.
 	Enabled bool `json:"enabled"`
-	// MaxUnhealthy: refuse remediation when MORE than this many worker
-	// nodes/machines are unhealthy (a mass outage is not per-node hardware
-	// failure), and never run more than this many remediations concurrently.
-	// 0 = never remediate.
+	// MaxUnhealthy, per pool: refuse remediation in a pool when MORE than
+	// this many of its worker nodes/machines are unhealthy (a mass outage is
+	// not per-node hardware failure), and never have more than this many
+	// disruptions of the pool in flight. 0 = never remediate.
 	MaxUnhealthy int `json:"maxUnhealthy"`
 	// NodeStartupTimeoutSeconds: grace for a fresh machine's node to join
 	// before the machine counts as failed.
@@ -76,7 +76,8 @@ type Healing struct {
 	// NotReady/Unknown before remediation.
 	UnhealthyAfterSeconds int `json:"unhealthyAfterSeconds"`
 	// CooldownSeconds: minimum pause between two remediations in the same
-	// pool (storm brake).
+	// pool. The agent doubles it for each further heal of the pool inside
+	// six hours (the backoff).
 	CooldownSeconds int `json:"cooldownSeconds"`
 }
 

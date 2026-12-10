@@ -37,14 +37,17 @@
 //     discipline, sized to P3.
 //   - Idempotent: a pool already at desiredReplicas reports done without
 //     patching, so restarts/re-polls reconverge with zero cluster writes.
-//   - MD edits touch exactly TWO fields: spec.replicas (scaling) and
-//     spec.template.spec.versions.kubelet (upgrades). No MD creates, no MD
-//     deletes, no machineType changes — anything else authorized-but-unbuilt
-//     is reported as unsupported/failed rather than improvised.
-//   - The P5 healer's guardrails (CP refusal, storm brake, cooldown,
-//     concurrency budget, autoscaler skip) are documented in heal.go; the
-//     P6 roll discipline (CP-version pre-flight, one pool at a time) in
-//     upgrade.go.
+//   - MD edits touch exactly TWO spec fields: spec.replicas (scaling) and
+//     spec.template.spec.versions.kubelet (upgrades). The healer also writes
+//     one annotation of its own, the heal ledger (kubehz.dev/heal-ledger, see
+//     heal_ledger.go). It is metadata and starts no roll. No MD creates, no
+//     MD deletes, no machineType changes: anything else
+//     authorized-but-unbuilt is reported as unsupported/failed rather than
+//     improvised.
+//   - The P5 healer's guardrails (CP refusal, storm brake, cooldown and
+//     backoff, hourly budgets, freeze, roll wait, autoscaler skip) are
+//     documented in heal.go; the P6 roll discipline (CP-version pre-flight,
+//     one pool at a time) in upgrade.go.
 package executor
 
 import (
@@ -153,9 +156,11 @@ type Executor struct {
 	// conservative cooldown — an agent crash-looping for any reason can never
 	// turn into a machine-delete loop (spec §4 "restart = fresh cooldown").
 	baseline time.Time
-	// lastHeal tracks the last remediation per pool (in-memory only, by
-	// design: the docs' guardrails plus baseline make persistence unnecessary
-	// and a PV/CRD would be state the user has to clean up).
+	// lastHeal tracks the last remediation per pool in this process. With
+	// baseline it gives the restart cooldown. The heal state that must
+	// survive a restart (the backoff, the budgets, a freeze) is the heal
+	// ledger on the pool's MachineDeployment (heal_ledger.go), not a PV or
+	// a CRD the user has to clean up.
 	lastHeal map[string]time.Time
 	// rollFrom remembers each pool's pre-roll kubelet version so P6 progress
 	// details can say "vFROM → vTO (n/m)" across passes. In-memory; after a
@@ -168,6 +173,23 @@ type Executor struct {
 	// then disabled for them, which is the conservative failure mode (a stuck
 	// teardown bills a zombie server; it never threatens availability).
 	healDeleted map[string]*healDeletion
+	// ownHeals: the heals of this process per pool inside the budget hour,
+	// on this process's clock (monotonic in production). The hourly budgets
+	// count these or the ledger's, whichever are more (heal.go budgetTimes).
+	ownHeals map[string][]time.Time
+	// rollWatch follows each pool's roll across passes, so that a roll
+	// without progress stops holding healing back (heal.go rollState);
+	// rollNoted is the last note logged per pool. In-memory: a restart starts
+	// the progress clock again, which only makes healing wait longer.
+	rollWatch map[string]*rollWatch
+	rollNoted map[string]string
+	// unstored holds the start of a freeze or a storm-brake episode that a
+	// failed ledger write did not store, so the next passes report the same
+	// since (heal.go heldSince).
+	unstored map[unstoredEvent]time.Time
+	// clampedHeals holds, for a ledger heal with a time after now, the time
+	// at which this process first read it (heal_ledger.go settleLedger).
+	clampedHeals map[clampKey]time.Time
 	// evictionTimeout is how long a heal-deleted Machine may sit deleting
 	// before the unwedge fires (KUBEHZ_HEAL_EVICTION_TIMEOUT_SECONDS).
 	evictionTimeout time.Duration
@@ -226,6 +248,11 @@ func New(dyn dynamic.Interface, store *actions.Store, opts Options) *Executor {
 		lastHeal:          make(map[string]time.Time),
 		rollFrom:          make(map[string]string),
 		healDeleted:       make(map[string]*healDeletion),
+		ownHeals:          make(map[string][]time.Time),
+		rollWatch:         make(map[string]*rollWatch),
+		rollNoted:         make(map[string]string),
+		unstored:          make(map[unstoredEvent]time.Time),
+		clampedHeals:      make(map[clampKey]time.Time),
 		evictionTimeout:   opts.EvictionTimeout,
 		machineTypeWarned: make(map[string]string),
 	}

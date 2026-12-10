@@ -250,13 +250,65 @@ type EventState struct {
 // upgrade progress, the remediated Machine's name for heal); Revision is the
 // desired-state revision the action executed against, so the dashboard can
 // correlate intent → outcome.
+//
+// Reason, Pool and Since are optional, and only heal actions set them.
+// Reason is a short machine-readable cause, one of the Heal* constants below.
+// Pool is the owning MachineDeployment. Since (RFC3339) is the start of the
+// event that the report describes, and it stays the same on every beat of
+// that event:
+// the api keys its durable heal record and its customer notification on
+// (reason, pool or target, since), so a repeated beat records nothing new.
+// An older api ignores the three fields.
 type Action struct {
 	Type     string `json:"type"`
 	Target   string `json:"target"`
 	Status   string `json:"status"`
 	Detail   string `json:"detail,omitempty"`
 	Revision int    `json:"revision"`
+	Reason   string `json:"reason,omitempty"`
+	Pool     string `json:"pool,omitempty"`
+	Since    string `json:"since,omitempty"`
 }
+
+// Heal reasons: the Reason of a heal action. The api records the ones that
+// name an event (replaced, storm-brake, frozen, budget, cluster-budget,
+// static-worker) and treats every other value as a plain status.
+const (
+	// HealReplaced: the agent deleted the Machine, and the MachineSet
+	// creates a replacement. Since = the deletion time.
+	HealReplaced = "replaced"
+	// HealStormBrake: more nodes of the pool are unhealthy than
+	// maxUnhealthy. Nothing in the pool is deleted. Since = the start of the
+	// brake episode.
+	HealStormBrake = "storm-brake"
+	// HealFrozen: a replacement did not join, and the pool is frozen until it
+	// serves again or a user removes the freeze. Since = the freeze time.
+	HealFrozen = "frozen"
+	// HealBudget: the pool used up its hourly heal budget. Since = the heal
+	// that used it up.
+	HealBudget = "budget"
+	// HealClusterBudget: the cluster used up its hourly heal budget. Since =
+	// the heal that used it up.
+	HealClusterBudget = "cluster-budget"
+	// HealStaticWorker: an unhealthy worker node has no Machine (a static
+	// worker), so the agent cannot replace it. Since = the node's Ready
+	// transition time.
+	HealStaticWorker = "static-worker"
+	// The plain statuses: the agent waits or refuses for a reason that is not
+	// an event of its own.
+	HealCooldown     = "cooldown"
+	HealBackoff      = "backoff"
+	HealInFlight     = "in-flight"
+	HealOutOfService = "out-of-service"
+	HealOutage       = "outage"
+	HealRoll         = "roll"
+	HealRefused      = "refused"
+	HealPolicy       = "policy"
+	HealQueued       = "queued"
+	HealLedger       = "ledger"
+	HealDeleteFailed = "delete-failed"
+	HealDeleting     = "deleting"
+)
 
 // MachineIssue is one machine-controller failure line, wire-identical to
 // kubehz-api's HeartbeatSchema machineIssues[] entry (d57c206): Pool is the
@@ -419,6 +471,9 @@ func ApplyCaps(p *Payload) {
 		p.Actions[i].Target = clamp(p.Actions[i].Target, MaxNameLen)
 		p.Actions[i].Status = clamp(p.Actions[i].Status, MaxStatusLen)
 		p.Actions[i].Detail = clamp(p.Actions[i].Detail, MaxDetailLen)
+		p.Actions[i].Reason = clamp(p.Actions[i].Reason, MaxStatusLen)
+		p.Actions[i].Pool = clamp(p.Actions[i].Pool, MaxStatusLen)
+		p.Actions[i].Since = clamp(p.Actions[i].Since, MaxVersionLen)
 		if p.Actions[i].Revision < 0 {
 			p.Actions[i].Revision = 0
 		}

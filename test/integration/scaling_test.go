@@ -10,7 +10,10 @@
 //
 // SCALING is the loop under test on purpose: it is the reversible one. It
 // patches one integer on one object, so a wrong answer costs a replica count,
-// never a deleted server. Healing deletes machines and is not run here.
+// never a deleted server. Healing deletes machines: heal_test.go runs it
+// against real kind nodes, and it needs a cluster with two workers (create
+// the cluster with --config test/integration/kind-heal.yaml; the other
+// tests run on that cluster too).
 // lease_test.go only reads the acting Lease (the apiserver's NotFound for a
 // deleted Lease); it never acts.
 //

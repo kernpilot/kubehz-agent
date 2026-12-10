@@ -8,9 +8,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -244,39 +246,76 @@ func TestHeal_RefusesControlPlaneMD(t *testing.T) {
 	}
 }
 
-// GUARDRAIL (storm brake): more unhealthy than maxUnhealthy → NOTHING is
-// deleted; every candidate reports failed with the exact refusal detail.
+// GUARDRAIL (storm brake, per pool): more unhealthy nodes in a pool than
+// maxUnhealthy: NOTHING in that pool is deleted; every candidate of it
+// reports failed with the exact refusal detail, the reason and the start of
+// the episode. A pool with one unhealthy node next to it still heals: the
+// brake counts per pool, as the policy text says.
 func TestHeal_StormBrake(t *testing.T) {
-	dyn := fakeDyn(selectorMD("pool-a"),
+	dyn := fakeDyn(selectorMD("pool-a"), selectorMD("pool-b"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)),
 		workerMachine("pool-a-2", "pool-a", "w-2", t0.Add(-time.Hour)),
-		workerMachine("pool-a-3", "pool-a", "w-3", t0.Add(-time.Hour)))
-	exec, store := newHealExecutor(dyn, []*corev1.Node{
+		workerMachine("pool-a-3", "pool-a", "w-3", t0.Add(-time.Hour)),
+		workerMachine("pool-b-1", "pool-b", "b-1", t0.Add(-time.Hour)),
+		workerMachine("pool-b-2", "pool-b", "b-2", t0.Add(-time.Hour)))
+	nodes := []*corev1.Node{
 		notReadyNode("w-1", corev1.ConditionFalse, t0.Add(-time.Hour), false),
 		notReadyNode("w-2", corev1.ConditionUnknown, t0.Add(-time.Hour), false),
 		readyNode("w-3"),
-	})
+		notReadyNode("b-1", corev1.ConditionFalse, t0.Add(-20*time.Minute), false),
+		readyNode("b-2"),
+	}
+	exec, store := newHealExecutor(dyn, nodes)
 
-	exec.Reconcile(context.Background(), healingDoc(4, 1)) // 2 unhealthy > 1
+	exec.Reconcile(context.Background(), healingDoc(4, 1)) // pool-a: 2 unhealthy > 1
 
 	for _, name := range []string{"pool-a-1", "pool-a-2", "pool-a-3"} {
 		if !machineExists(t, dyn, name) {
 			t.Fatalf("storm brake failed: %s was deleted", name)
 		}
 	}
-	const wantDetail = "unhealthy count 2 exceeds maxUnhealthy 1 — refusing (possible outage)"
+	const wantDetail = "unhealthy count 2 in pool pool-a exceeds maxUnhealthy 1: refusing (possible outage)"
+	wantSince := t0.UTC().Format(time.RFC3339)
 	for _, target := range []string{"pool-a-1", "pool-a-2"} {
 		a := findAction(t, store, target)
-		if a.Status != state.ActionFailed || a.Detail != wantDetail {
-			t.Errorf("action %s = %+v, want failed %q", target, a, wantDetail)
+		if a.Status != state.ActionFailed || a.Detail != wantDetail || a.Reason != state.HealStormBrake ||
+			a.Pool != "pool-a" || a.Since != wantSince {
+			t.Errorf("action %s = %+v, want failed %q, reason %s, since %s", target, a, wantDetail, state.HealStormBrake, wantSince)
 		}
 	}
-	if len(store.Snapshot()) != 2 {
+	if machineExists(t, dyn, "pool-b-1") {
+		t.Errorf("the brake of pool-a stopped the heal of pool-b: the brake must count per pool")
+	}
+	if a := findAction(t, store, "pool-b-1"); a.Status != state.ActionDone || a.Reason != state.HealReplaced {
+		t.Errorf("pool-b-1 = %+v, want done/replaced", a)
+	}
+	if got := len(store.Snapshot()); got != 3 {
 		t.Errorf("healthy machines must not be reported: %+v", store.Snapshot())
+	}
+	if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.At.Equal(t0) {
+		t.Fatalf("the brake episode is not in the ledger: %+v", l)
+	}
+
+	// The episode keeps its start on later passes, also after a restart: one
+	// record and one notification in the api, not one per pass.
+	later := t0.Add(40 * time.Minute)
+	restarted, store2 := newHealExecutor(dyn, nodes)
+	restarted.now = func() time.Time { return later }
+	restarted.Reconcile(context.Background(), healingDoc(4, 1))
+	if a := findAction(t, store2, "pool-a-1"); a.Reason != state.HealStormBrake || a.Since != wantSince {
+		t.Errorf("after a restart: action = %+v, want the same episode start %s", a, wantSince)
+	}
+
+	// One node recovers: the brake ends, and the ledger forgets the episode.
+	nodes[1] = readyNode("w-2")
+	restarted.Reconcile(context.Background(), healingDoc(4, 1))
+	if l := ledgerOf(t, dyn, "pool-a"); l.Brake != nil {
+		t.Errorf("the brake episode stayed in the ledger after it ended: %+v", l)
 	}
 }
 
-// maxUnhealthy 0 = "never remediate": any candidate trips the storm brake.
+// maxUnhealthy 0 = "never remediate": every candidate is refused. The reason
+// is the policy, not a storm brake (no brake episode, no notification).
 func TestHeal_MaxUnhealthyZeroNeverRemediates(t *testing.T) {
 	dyn := fakeDyn(selectorMD("pool-a"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)))
@@ -289,8 +328,8 @@ func TestHeal_MaxUnhealthyZeroNeverRemediates(t *testing.T) {
 	if !machineExists(t, dyn, "pool-a-1") {
 		t.Fatalf("maxUnhealthy 0 must never delete")
 	}
-	if a := findAction(t, store, "pool-a-1"); a.Status != state.ActionFailed {
-		t.Errorf("action = %+v, want storm-brake refusal", a)
+	if a := findAction(t, store, "pool-a-1"); a.Status != state.ActionFailed || a.Reason != state.HealPolicy {
+		t.Errorf("action = %+v, want the policy refusal", a)
 	}
 }
 
@@ -352,28 +391,45 @@ func TestHeal_CooldownPerPoolAndRestartBaseline(t *testing.T) {
 	}
 }
 
-// GUARDRAIL (concurrency budget): machines already being deleted count as
-// in-flight disruptions; at budget 0 a new candidate waits (pending).
+// GUARDRAIL (concurrency budget, per pool): machines of a pool that are
+// already being deleted count as in-flight disruptions of that pool; at
+// budget 0 a new candidate of the pool waits (pending). A deletion in another
+// pool does not hold it back.
 func TestHeal_ConcurrencyBudgetCountsInFlight(t *testing.T) {
-	deleting := workerMachine("pool-b-going", "pool-b", "", t0.Add(-time.Hour))
-	delTS := metav1.NewTime(t0)
-	deleting.SetDeletionTimestamp(&delTS)
-	deleting.SetFinalizers([]string{"machine.cluster.k8s.io"})
+	deleting := func(name, pool string) *unstructured.Unstructured {
+		m := workerMachine(name, pool, "", t0.Add(-time.Hour))
+		delTS := metav1.NewTime(t0)
+		m.SetDeletionTimestamp(&delTS)
+		m.SetFinalizers([]string{"machine.cluster.k8s.io"})
+		return m
+	}
 
-	dyn := fakeDyn(selectorMD("pool-a"), selectorMD("pool-b"),
+	dyn := fakeDyn(selectorMDWithReplicas("pool-a", 3), selectorMDWithReplicas("pool-b", 3), selectorMD("pool-c"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)),
-		deleting)
+		workerMachine("pool-a-2", "pool-a", "w-2", t0.Add(-time.Hour)),
+		deleting("pool-a-going", "pool-a"),
+		workerMachine("pool-b-1", "pool-b", "b-1", t0.Add(-time.Hour)),
+		workerMachine("pool-b-2", "pool-b", "b-2", t0.Add(-time.Hour)),
+		workerMachine("pool-b-3", "pool-b", "b-3", t0.Add(-time.Hour)),
+		deleting("pool-c-going", "pool-c"))
 	exec, store := newHealExecutor(dyn, []*corev1.Node{
 		notReadyNode("w-1", corev1.ConditionFalse, t0.Add(-time.Hour), false),
+		readyNode("w-2"),
+		notReadyNode("b-1", corev1.ConditionFalse, t0.Add(-20*time.Minute), false),
+		readyNode("b-2"), readyNode("b-3"),
 	})
 
-	exec.Reconcile(context.Background(), healingDoc(4, 1)) // budget 1 - 1 in flight = 0
+	exec.Reconcile(context.Background(), healingDoc(4, 1)) // pool-a: budget 1 - 1 in flight = 0
 
 	if !machineExists(t, dyn, "pool-a-1") {
-		t.Fatalf("budget violated: deleted while a disruption is in flight")
+		t.Fatalf("budget violated: deleted while a disruption of its pool is in flight")
 	}
-	if a := findAction(t, store, "pool-a-1"); a.Status != state.ActionPending || !strings.Contains(a.Detail, "in flight") {
+	if a := findAction(t, store, "pool-a-1"); a.Status != state.ActionPending || !strings.Contains(a.Detail, "in flight") ||
+		a.Reason != state.HealInFlight {
 		t.Errorf("action = %+v, want in-flight pending", a)
+	}
+	if machineExists(t, dyn, "pool-b-1") {
+		t.Errorf("a deletion in pool-c held back the heal of pool-b: the budget must count per pool")
 	}
 }
 
@@ -451,12 +507,15 @@ func TestHeal_ServerGateRequiresBothBits(t *testing.T) {
 
 // A delete failure halts the pass (remaining candidates queue as pending) —
 // the §3 halt-on-failure discipline.
+// Here the apiserver refuses the delete (see
+// TestHeal_UncertainDeleteKeepsTheHeal for a delete whose result is unknown).
 func TestHeal_HaltsOnDeleteFailure(t *testing.T) {
 	dyn := fakeDyn(selectorMD("pool-a"), selectorMD("pool-b"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)),
 		workerMachine("pool-b-1", "pool-b", "w-2", t0.Add(-time.Hour)))
 	dyn.PrependReactor("delete", "machines", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("machines.cluster.k8s.io is forbidden")
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cluster.k8s.io", Resource: "machines"},
+			"pool-a-1", errors.New("no delete verb"))
 	})
 	// The two failures are STAGGERED on purpose: two nodes failing inside
 	// simultaneousFailureWindow is an outage signature and would be refused
@@ -475,11 +534,20 @@ func TestHeal_HaltsOnDeleteFailure(t *testing.T) {
 	if b := findAction(t, store, "pool-b-1"); b.Status != state.ActionPending || !strings.Contains(b.Detail, "queued") {
 		t.Errorf("second action = %+v, want queued behind the failure", b)
 	}
+	// The heal went into the ledger before the delete, and came out again
+	// when the apiserver refused the delete: a refused delete is no heal,
+	// and it uses no budget.
+	if l := ledgerOf(t, dyn, "pool-a"); len(l.Heals) != 0 {
+		t.Errorf("the ledger keeps the heal of a failed delete: %+v", l)
+	}
 }
 
 // A node that recovers on its own retires its stale pending/refused report;
 // done outcomes stay visible for the revision. The pool has four serving
 // machines, so the two unhealthy ones stay inside the fraction cap (2 of 6).
+// No machine-controller deletes the node w-1 of the healed machine here, so
+// it stays without a Machine. Its ledger heal names it, so it is not
+// reported as a static worker.
 func TestHeal_PrunesRecoveredReportsKeepsDone(t *testing.T) {
 	dyn := fakeDyn(selectorMD("pool-a"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)),
@@ -499,6 +567,9 @@ func TestHeal_PrunesRecoveredReportsKeepsDone(t *testing.T) {
 	exec.Reconcile(context.Background(), healingDoc(4, 2))
 	if a := findAction(t, store, "pool-a-2"); a.Status != state.ActionPending {
 		t.Fatalf("precondition: want pending for pool-a-2, got %+v", a)
+	}
+	if l := ledgerOf(t, dyn, "pool-a"); len(l.Heals) != 1 || l.Heals[0].Machine != "pool-a-1" || l.Heals[0].Node != "w-1" {
+		t.Fatalf("ledger = %+v, want the heal of pool-a-1 with its node w-1", l)
 	}
 
 	// w-2 recovers on its own → its pending report is pruned; the done
@@ -751,29 +822,36 @@ func TestHeal_FractionRefusesAPoolMostlyOutOfService(t *testing.T) {
 // LOCAL BOUND (fraction, failed replacements): a replacement that never
 // joins becomes a candidate itself once it is older than the startup
 // timeout. It must keep counting as out of service: the deletion that caused
-// it has not recovered. Twelve machines, four of them failed one after the
-// other, eight Ready; a wrong-but-plausible document (maxUnhealthy 50,
-// cooldown 0).
+// it has not recovered. (A replacement of a heal in the ledger freezes the
+// pool, see TestHeal_ReplacementThatNeverJoinsFreezesThePool. These four have
+// no ledger heal, for example because a user removed the ledger, so only the
+// fraction stops them.) Twelve machines: four replacements that never
+// joined, two failed machines, six Ready; a wrong-but-plausible document
+// (maxUnhealthy 50, cooldown 0).
 //
-//  1. Healing deletes the four, one pass at a time (4 of 12 is the cap).
-//  2. Their four replacements never join, and two more machines fail.
-//     Six of twelve are out of service: nothing more is deleted, whatever
-//     the candidates are.
-//  3. Two replacements join and serve. Four of twelve are out of service
-//     again, and healing acts again.
+//  1. Six of twelve are out of service: nothing is deleted, whatever the
+//     candidates are.
+//  2. Two replacements join and serve. Four of twelve are out of service,
+//     and healing acts again, on one machine.
 func TestHeal_FailedReplacementsKeepCounting(t *testing.T) {
 	objs := []runtime.Object{selectorMDWithReplicas("pool-a", 12)}
-	nodes := make([]*corev1.Node, 0, 16)
-	for i := 0; i < 12; i++ {
+	nodes := make([]*corev1.Node, 0, 14)
+	for i := 0; i < 8; i++ {
 		name := "pool-a-" + string(rune('a'+i))
 		node := "w-" + string(rune('a'+i))
 		objs = append(objs, workerMachine(name, "pool-a", node, t0.Add(-2*time.Hour)))
-		if i < 4 {
+		if i < 2 {
 			// Staggered by ten minutes: no outage signature.
-			nodes = append(nodes, notReadyNode(node, corev1.ConditionFalse, t0.Add(-time.Duration(60-10*i)*time.Minute), false))
+			nodes = append(nodes, notReadyNode(node, corev1.ConditionFalse, t0.Add(-time.Duration(30-10*i)*time.Minute), false))
 			continue
 		}
 		nodes = append(nodes, readyNode(node))
+	}
+	var replacements []string
+	for i := 1; i <= 4; i++ {
+		name := "pool-a-new" + string(rune('0'+i))
+		replacements = append(replacements, name)
+		objs = append(objs, workerMachine(name, "pool-a", "", t0.Add(-30*time.Minute)))
 	}
 	dyn := fakeDyn(objs...)
 	exec, store := newHealExecutor(dyn, nil)
@@ -781,15 +859,6 @@ func TestHeal_FailedReplacementsKeepCounting(t *testing.T) {
 
 	doc := healingDoc(4, 50)
 	doc.Healing.CooldownSeconds = 0
-	pass := 0
-	run := func(n int) {
-		for ; n > 0; n-- {
-			at := t0.Add(time.Duration(pass) * 6 * time.Minute)
-			exec.now = func() time.Time { return at }
-			exec.Reconcile(context.Background(), doc)
-			pass++
-		}
-	}
 	gone := func(names ...string) int {
 		n := 0
 		for _, name := range names {
@@ -799,42 +868,26 @@ func TestHeal_FailedReplacementsKeepCounting(t *testing.T) {
 		}
 		return n
 	}
-	originals := []string{"pool-a-e", "pool-a-f", "pool-a-g", "pool-a-h", "pool-a-i", "pool-a-j", "pool-a-k", "pool-a-l"}
+	serving := []string{"pool-a-c", "pool-a-d", "pool-a-e", "pool-a-f", "pool-a-g", "pool-a-h"}
 
-	// 1. The four failed machines go, one per pass.
-	run(4)
-	if got := gone("pool-a-a", "pool-a-b", "pool-a-c", "pool-a-d"); got != 4 {
-		t.Fatalf("phase 1: %d of the 4 failed machines deleted, want 4", got)
+	// 1. Six of twelve out of service.
+	for pass := 0; pass < 4; pass++ {
+		at := t0.Add(time.Duration(pass) * 6 * time.Minute)
+		exec.now = func() time.Time { return at }
+		exec.Reconcile(context.Background(), doc)
 	}
-
-	// 2. Four replacements that never join (created one pass ago, older than
-	// the startup timeout by the time phase 2 runs), and two more machines
-	// fail.
-	created := t0.Add(time.Duration(pass-1) * 6 * time.Minute)
-	var replacements []string
-	for i := 1; i <= 4; i++ {
-		name := "pool-a-new" + string(rune('0'+i))
-		replacements = append(replacements, name)
-		if _, err := dyn.Resource(machines.MachineGVR).Namespace(ns).Create(context.Background(),
-			workerMachine(name, "pool-a", "", created), metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
+	if got := gone(append(append([]string{"pool-a-a", "pool-a-b"}, replacements...), serving...)...); got != 0 {
+		t.Fatalf("phase 1: %d machines deleted while 6 of 12 were out of service (4 replacements never joined), want 0", got)
 	}
-	nodes[4] = notReadyNode("w-e", corev1.ConditionFalse, t0.Add(time.Duration(pass-1)*6*time.Minute-20*time.Minute), false)
-	nodes[5] = notReadyNode("w-f", corev1.ConditionFalse, t0.Add(time.Duration(pass-1)*6*time.Minute-10*time.Minute), false)
-	pass += 2 // the replacements are now 18 minutes old, past the 10-minute startup timeout
-	run(4)
-	if got := gone(originals...) + gone(replacements...); got != 0 {
-		t.Fatalf("phase 2: %d machines deleted while 6 of 12 were out of service (4 replacements never joined), want 0", got)
-	}
-	for _, name := range append([]string{"pool-a-e", "pool-a-f"}, replacements...) {
+	for _, name := range append([]string{"pool-a-a", "pool-a-b"}, replacements...) {
 		a := findAction(t, store, name)
-		if a.Status != state.ActionPending || !strings.Contains(a.Detail, "has 6 of its 12 machines out of service") {
-			t.Errorf("phase 2: action %s = %+v, want the fraction wait", name, a)
+		if a.Status != state.ActionPending || !strings.Contains(a.Detail, "has 6 of its 12 machines out of service") ||
+			a.Reason != state.HealOutOfService {
+			t.Errorf("phase 1: action %s = %+v, want the fraction wait", name, a)
 		}
 	}
 
-	// 3. Two replacements join and serve: four of twelve are out of service,
+	// 2. Two replacements join and serve: four of twelve are out of service,
 	// and healing acts again.
 	for i, name := range replacements[:2] {
 		node := "w-new" + string(rune('1'+i))
@@ -848,11 +901,13 @@ func TestHeal_FailedReplacementsKeepCounting(t *testing.T) {
 		}
 		nodes = append(nodes, readyNode(node))
 	}
-	run(1)
-	if got := gone("pool-a-e", "pool-a-f") + gone(replacements[2:]...); got != 1 {
-		t.Errorf("phase 3: %d candidates deleted after two replacements served, want 1", got)
+	at := t0.Add(30 * time.Minute)
+	exec.now = func() time.Time { return at }
+	exec.Reconcile(context.Background(), doc)
+	if got := gone("pool-a-a", "pool-a-b") + gone(replacements[2:]...); got != 1 {
+		t.Errorf("phase 2: %d candidates deleted after two replacements served, want 1", got)
 	}
-	if got := gone(originals[2:]...) + gone(replacements[:2]...); got != 0 {
-		t.Errorf("phase 3: %d serving machines deleted, want 0", got)
+	if got := gone(serving...) + gone(replacements[:2]...); got != 0 {
+		t.Errorf("phase 2: %d serving machines deleted, want 0", got)
 	}
 }

@@ -414,6 +414,52 @@ func TestPayload_ActionsWireShape(t *testing.T) {
 	}
 }
 
+// A heal action carries its reason, pool and since under the wire names the
+// api reads; an action without them sends none of the three keys, so an
+// older api sees the shape it knows.
+func TestPayload_HealActionWireShape(t *testing.T) {
+	b, err := json.Marshal(&Payload{Actions: []Action{{
+		Type: ActionHeal, Target: "pool-a-1", Status: ActionDone, Revision: 4,
+		Reason: HealReplaced, Pool: "pool-a", Since: "2026-12-10T12:00:00Z",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"reason":"replaced"`, `"pool":"pool-a"`, `"since":"2026-12-10T12:00:00Z"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("heal action JSON missing %s\ngot: %s", want, b)
+		}
+	}
+
+	plain, err := json.Marshal(&Payload{Actions: []Action{{
+		Type: ActionScale, Target: "pool-a", Status: ActionDone, Revision: 4,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"reason"`, `"pool"`, `"since"`} {
+		if strings.Contains(string(plain), key) {
+			t.Errorf("an action without %s still sends the key: %s", key, plain)
+		}
+	}
+}
+
+// The heal fields are clamped to the api's bounds: reason and pool share the
+// status cap, since the timestamp cap.
+func TestApplyCaps_ClampsHealFields(t *testing.T) {
+	p := &Payload{Actions: []Action{{
+		Type: ActionHeal, Target: "pool-a-1", Status: ActionFailed,
+		Reason: strings.Repeat("r", MaxStatusLen+9),
+		Pool:   strings.Repeat("p", MaxStatusLen+9),
+		Since:  strings.Repeat("s", MaxVersionLen+9),
+	}}}
+	ApplyCaps(p)
+	a := p.Actions[0]
+	if len(a.Reason) != MaxStatusLen || len(a.Pool) != MaxStatusLen || len(a.Since) != MaxVersionLen {
+		t.Errorf("heal fields not clamped: reason %d, pool %d, since %d", len(a.Reason), len(a.Pool), len(a.Since))
+	}
+}
+
 func TestApplyCaps_Idempotent(t *testing.T) {
 	p := &Payload{ClusterID: "cluster.example.com", Nodes: []NodeState{{Name: "n1"}}}
 	ApplyCaps(p)

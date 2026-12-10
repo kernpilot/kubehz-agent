@@ -79,7 +79,10 @@ jobs:
     # drives a fake dynamic client, so the SCALING loop — the reversible one —
     # also runs against a throwaway kind cluster: real merge patches, real
     # schema validation of spec.replicas, real resourceVersion (which is how
-    # "idempotent" gets measured instead of asserted). See test/integration.
+    # "idempotent" gets measured instead of asserted). The HEALING loop runs
+    # there too: the cluster has two workers, and the test binds a Machine to
+    # each and pauses one worker's container, so the node controller marks
+    # the node unhealthy. See test/integration.
     # After the unit lane: a broken tree must not spend a cluster.
     needs: test
     runs-on: ubuntu-latest
@@ -97,9 +100,10 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           cluster_name: kubehz-agent-it
+          config: test/integration/kind-heal.yaml
           node_image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
 
-      - name: Scaling loop against a real apiserver
+      - name: Scaling and healing loops against a real apiserver
         run: go test -tags integration -count=1 -v ./test/integration/...
 
   image:
