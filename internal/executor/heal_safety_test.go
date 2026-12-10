@@ -337,8 +337,8 @@ func TestHeal_LedgerConflictReadsTheOtherWritersState(t *testing.T) {
 
 // A conflict in the middle of a pass: the end of a storm-brake episode meets
 // an edit of the MachineDeployment. The roll state and the counts of the
-// pass come from its first list, so the pass deletes nothing in the pool;
-// the next pass heals.
+// pass come from its first list, so the pass deletes nothing in the pool.
+// The next pass stores the end, and the first pass after the hold heals.
 func TestHeal_ConflictMidPassHealsNothingMoreInThePool(t *testing.T) {
 	ctx := context.Background()
 	md := withLedger(selectorMDWithReplicas("pool-a", 3), healLedger{Brake: &ledgerBrake{At: t0.Add(-30 * time.Minute)}})
@@ -376,17 +376,27 @@ func TestHeal_ConflictMidPassHealsNothingMoreInThePool(t *testing.T) {
 
 	exec.now = func() time.Time { return t0.Add(time.Minute) }
 	exec.Reconcile(ctx, doc)
+	if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.Ended.Equal(t0.Add(time.Minute)) {
+		t.Errorf("the end of the brake episode is not stored: %+v", l.Brake)
+	}
+	if !machineExists(t, dyn, "pool-a-1") {
+		t.Fatalf("pool-a-1 was healed inside the hold after the brake")
+	}
+
+	exec.now = func() time.Time { return t0.Add(6 * time.Minute) }
+	exec.Reconcile(ctx, doc)
 	if machineExists(t, dyn, "pool-a-1") {
-		t.Errorf("the next pass did not heal")
+		t.Errorf("the first pass after the hold did not heal")
 	}
 	if l := ledgerOf(t, dyn, "pool-a"); l.Brake != nil {
-		t.Errorf("the end of the brake episode is not stored: %+v", l.Brake)
+		t.Errorf("the record stayed after the hold: %+v", l.Brake)
 	}
 }
 
 // CLOCKS: a heal time after now (an agent with a clock ahead wrote it, or
 // this clock stepped back) counts as now, and an old heal drops out. The
-// freeze and brake times are the since of an event and stay.
+// freeze and brake times (the since of an event, and the end of a brake)
+// stay.
 func TestHealLedger_Settle(t *testing.T) {
 	eventAt := t0.Add(30 * time.Minute)
 	l := healLedger{
@@ -396,13 +406,13 @@ func TestHealLedger_Settle(t *testing.T) {
 			{Machine: "recent", At: t0.Add(-30 * time.Minute)},
 		},
 		Frozen: &ledgerFreeze{At: eventAt, Machine: "m-1"},
-		Brake:  &ledgerBrake{At: eventAt},
+		Brake:  &ledgerBrake{At: eventAt, Ended: eventAt},
 	}
 	l.settle(t0)
 	if len(l.Heals) != 2 || l.Heals[0].Machine != "recent" || l.Heals[1].Machine != "ahead" || !l.Heals[1].At.Equal(t0) {
 		t.Errorf("heals = %+v, want recent, then ahead at now", l.Heals)
 	}
-	if !l.Frozen.At.Equal(eventAt) || !l.Brake.At.Equal(eventAt) {
+	if !l.Frozen.At.Equal(eventAt) || !l.Brake.At.Equal(eventAt) || !l.Brake.Ended.Equal(eventAt) {
 		t.Errorf("settle moved the since of an event: %+v %+v", l.Frozen, l.Brake)
 	}
 }
@@ -987,7 +997,8 @@ func TestHeal_RollDoesNotWaitForAMachineThatFailedToJoin(t *testing.T) {
 
 // A FAILED BRAKE WRITE keeps the since of the episode: the next passes
 // report the same since, so the api records one event. After the write
-// succeeds, a later episode has a since of its own.
+// succeeds, the end is stored, and an episode after the hold has a since of
+// its own.
 func TestHeal_FailedBrakeWriteKeepsTheSince(t *testing.T) {
 	ctx := context.Background()
 	objs := []runtime.Object{selectorMDWithReplicas("pool-a", 6)}
@@ -1041,8 +1052,8 @@ func TestHeal_FailedBrakeWriteKeepsTheSince(t *testing.T) {
 		nodes[i] = readyNode(nodes[i].Name)
 	}
 	pass(t0.Add(20 * time.Minute))
-	if l := ledgerOf(t, dyn, "pool-a"); l.Brake != nil {
-		t.Fatalf("the brake did not end: %+v", l.Brake)
+	if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.At.Equal(t0) || !l.Brake.Ended.Equal(t0.Add(20*time.Minute)) {
+		t.Fatalf("the end of the brake = %+v, want the start %s and the end at +20m", l.Brake, since(t0))
 	}
 	nodes = unhealthy(t0.Add(30 * time.Minute))
 	pass(t0.Add(time.Hour + 30*time.Minute))

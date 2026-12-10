@@ -24,14 +24,18 @@
 //     annotation.
 //   - brake: the start of a storm-brake episode, so that every beat of one
 //     episode carries the same `since` (one record and one notification in
-//     the api, also across a restart).
+//     the api, also across a restart), and its end. After the end, the pool
+//     holds for unhealthyAfter (heal.go brakeHold). The ended episode stays
+//     in the ledger until the hold is over, so that a restart keeps the
+//     rest of the hold. An agent without the hold ignores the end and
+//     removes the record, so the format version stays 1.
 //
 // The agent writes the annotation only when the state changes (a heal, a
-// freeze, an unfreeze, a brake start or end), never on a pass that only
-// reads. The value is small: heals older than healBackoffWindow go, and at
-// most maxLedgerHeals entries stay. A pass also drops them when it reads the
-// ledger (settle), so an old heal has no effect even when nothing was
-// written since.
+// freeze, an unfreeze, a brake start or end, the end of a hold), never on a
+// pass that only reads. The value is small: heals older than
+// healBackoffWindow go, and at most maxLedgerHeals entries stay. A pass also
+// drops them when it reads the ledger (settle), so an old heal has no effect
+// even when nothing was written since.
 //
 // Each write carries the resourceVersion of the MachineDeployment that the
 // pass listed. When the object changed since (a second agent replica during
@@ -114,9 +118,12 @@ type ledgerFreeze struct {
 	Reason  string    `json:"reason"`
 }
 
-// ledgerBrake records the start of a storm-brake episode.
+// ledgerBrake records a storm-brake episode: its start, and its end when
+// the pool has no more candidates than maxUnhealthy (zero while the episode
+// goes on). An ongoing episode writes no end.
 type ledgerBrake struct {
-	At time.Time `json:"at"`
+	At    time.Time `json:"at"`
+	Ended time.Time `json:"ended,omitzero"`
 }
 
 // empty reports whether the ledger holds nothing (the annotation is then

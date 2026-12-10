@@ -306,11 +306,19 @@ func TestHeal_StormBrake(t *testing.T) {
 		t.Errorf("after a restart: action = %+v, want the same episode start %s", a, wantSince)
 	}
 
-	// One node recovers: the brake ends, and the ledger forgets the episode.
+	// One node recovers: the brake ends. The ledger keeps the episode with
+	// its end while the pool holds, and the last unhealthy machine waits
+	// (heal_hold_test.go has the rest of the hold).
 	nodes[1] = readyNode("w-2")
 	restarted.Reconcile(context.Background(), healingDoc(4, 1))
-	if l := ledgerOf(t, dyn, "pool-a"); l.Brake != nil {
-		t.Errorf("the brake episode stayed in the ledger after it ended: %+v", l)
+	if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.At.Equal(t0) || !l.Brake.Ended.Equal(later) {
+		t.Errorf("brake after the end = %+v, want the start t0 and the end %s", l.Brake, later)
+	}
+	if a := findAction(t, store2, "pool-a-1"); a.Status != state.ActionPending || a.Reason != state.HealStormBrake || a.Since != wantSince {
+		t.Errorf("after the end: action = %+v, want the hold of the episode since %s", a, wantSince)
+	}
+	if !machineExists(t, dyn, "pool-a-1") {
+		t.Errorf("pool-a-1 was healed at the end of the brake")
 	}
 }
 

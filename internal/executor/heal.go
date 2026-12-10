@@ -18,7 +18,12 @@
 //     failure, and deleting machines into it makes it worse. Every candidate
 //     of the pool is reported failed with the refusal, and the start of the
 //     episode is kept in the heal ledger, so the api records one event (and
-//     sends one notification) per episode.
+//     sends one notification) per episode. When the episode ends, the pool
+//     HOLDS for unhealthyAfter: the machines of an outage serve again one by
+//     one, and the last of them gets the same time as a new failure before
+//     it is replaced. The hold reports the episode (same reason, same since),
+//     and the ledger keeps its end, so a restart keeps the rest of the hold.
+//     A brake inside the hold continues the episode (see updateBrake).
 //   - CONCURRENCY BUDGET, per pool: at most maxUnhealthy disruptions in
 //     flight in a pool; ANY machine of the pool that is already deleting
 //     (ours, a scale-down, a P6 roll replacement) counts against the budget.
@@ -261,6 +266,11 @@ type poolHealState struct {
 	// come from the first list of the pass, so the pass heals nothing more
 	// in the pool; the next pass decides on a new list.
 	changed bool
+
+	// brakeHold: the rest of the hold after the end of a storm-brake
+	// episode (0 = no hold), and brakeSince, the start of that episode.
+	brakeHold  time.Duration
+	brakeSince time.Time
 }
 
 // rollCount is what the machines of one pool say about a roll to the kubelet
@@ -334,6 +344,9 @@ type healPassInput struct {
 	// healBudgetWindow, oldest first. A remediation of this pass goes in at
 	// its place in that order (insertHealSorted).
 	clusterHeals []ledgerHeal
+	// unhealthyAfter: the floored detection window, also the length of the
+	// hold after a storm-brake episode (brakeHold).
+	unhealthyAfter time.Duration
 }
 
 // healDecision is the outcome of decideHeal for one candidate: act, or a
@@ -517,7 +530,8 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 	census := censusFor(machineList, nodes, byNodeName, resolver)
 
 	// The ledger state changes of this pass (freeze, unfreeze, brake start
-	// and end) are written before any decision, so the decisions read them.
+	// and end, the end of a hold) are written before any decision, so the
+	// decisions read them.
 	e.updateHealLedgers(ctx, pools, cands, census, pol, startupTimeout, now)
 
 	if len(cands) == 0 {
@@ -526,11 +540,12 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 
 	// ── LOCAL SANITY BOUNDS (independent of the server's numbers).
 	in := &healPassInput{
-		pol:          pol,
-		now:          now,
-		cooldown:     cooldown,
-		bounds:       e.localBoundsFor(cands, census),
-		clusterHeals: clusterHealsWithin(pools, now),
+		pol:            pol,
+		now:            now,
+		cooldown:       cooldown,
+		bounds:         e.localBoundsFor(cands, census),
+		clusterHeals:   clusterHealsWithin(pools, now),
+		unhealthyAfter: unhealthyAfter,
 	}
 
 	halted := false
@@ -621,6 +636,11 @@ func (e *Executor) poolHealStates(mds []unstructured.Unstructured, machineList [
 	for ev := range e.unstored {
 		if pools[ev.pool] == nil {
 			delete(e.unstored, ev)
+		}
+	}
+	for pool := range e.brakeEnds {
+		if pools[pool] == nil {
+			delete(e.brakeEnds, pool)
 		}
 	}
 	// The heals of a pool that is gone count no more: its ledger is gone
@@ -724,14 +744,16 @@ func mdPaused(md *unstructured.Unstructured) bool {
 //     longer frozen. A pool between the delete of a machine and the create of
 //     its replacement has a slot that does not serve, so it stays frozen.
 //   - BRAKE: a storm-brake episode starts when the pool has more candidates
-//     than maxUnhealthy, and ends when it has not.
+//     than maxUnhealthy, and ends when it has not. After the end, the pool
+//     holds for unhealthyAfter, and then the record goes (see updateBrake).
 //
 // A failed write is logged, and the pass goes on with the state that is
-// safer: a freeze and a brake hold for this pass, and an unfreeze does not.
-// The start of a freeze or a brake that is not stored is held in memory
-// (heldSince), so the next passes report the same since and the api records
-// one event. The next pass reads the annotation again and tries the same
-// change again.
+// safer: a freeze, a brake and the end of a brake hold for this pass, and
+// an unfreeze does not. The start of a freeze or a brake that is not stored
+// is held in memory (heldSince), so the next passes report the same since
+// and the api records one event. The end of a brake that is not stored is
+// held too (brakeEndedAt), so the hold counts from the first end. The next
+// pass reads the annotation again and tries the same change again.
 func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*poolHealState, cands []healCandidate,
 	census workerCensus, pol desired.Healing, startupTimeout time.Duration, now time.Time) {
 	at := now.UTC().Truncate(time.Second)
@@ -740,6 +762,7 @@ func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*pool
 	// a drain can hold up the delete and with it the replacement. A scale-up
 	// hours later is outside it.
 	window := max(startupTimeout, healBudgetWindow)
+	hold := flooredWindow(pol.UnhealthyAfterSeconds)
 
 	for _, c := range cands {
 		st := pools[c.pool]
@@ -787,6 +810,7 @@ func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*pool
 		if !st.healable {
 			e.releaseSince(heldFreeze, pool)
 			e.releaseSince(heldBrake, pool)
+			delete(e.brakeEnds, pool)
 			continue
 		}
 		if st.ledger == nil {
@@ -809,37 +833,146 @@ func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*pool
 			}
 		}
 		braked := pol.MaxUnhealthy > 0 && st.candidates > pol.MaxUnhealthy
-		switch {
-		case braked && next.Brake == nil:
-			next.Brake = &ledgerBrake{At: e.heldSince(heldBrake, pool, at)}
+		if e.updateBrake(pool, next, braked, at, now, hold) {
 			changed = true
-			e.log.Warn("heal: storm brake engaged", "pool", pool,
-				"unhealthy", st.candidates, "maxUnhealthy", pol.MaxUnhealthy)
-		case !braked && next.Brake != nil:
-			next.Brake = nil
-			changed = true
+			if braked {
+				e.log.Warn("heal: storm brake engaged", "pool", pool,
+					"unhealthy", st.candidates, "maxUnhealthy", pol.MaxUnhealthy)
+			}
 		}
-		if !braked {
+		if next.Brake == nil {
 			e.releaseSince(heldBrake, pool)
 		}
-		if !changed {
-			continue
-		}
-		if err := e.storeLedger(ctx, st, next, now); err != nil {
-			e.log.Warn("heal: cannot write the heal ledger of a pool (fail-soft; retrying next poll)",
-				"pool", pool, "error", err.Error())
-			if braked && next.Brake != nil {
-				e.holdSince(heldBrake, pool, next.Brake.At)
-				if st.ledger != nil && st.ledger.Brake == nil {
-					held := st.ledger.clone()
-					held.Brake = next.Brake
-					st.ledger = held
+		if changed {
+			if err := e.storeLedger(ctx, st, next, now); err != nil {
+				e.log.Warn("heal: cannot write the heal ledger of a pool (fail-soft; retrying next poll)",
+					"pool", pool, "error", err.Error())
+				if next.Brake != nil {
+					// The episode, or its end, holds for this pass. On a
+					// conflict the pass keeps a brake of the other writer.
+					if braked {
+						// The next passes report the same since.
+						e.holdSince(heldBrake, pool, next.Brake.At)
+					}
+					if st.ledger != nil && (st.ledger.Brake == nil || !st.changed) {
+						held := st.ledger.clone()
+						b := *next.Brake
+						held.Brake = &b
+						st.ledger = held
+					}
 				}
+			} else {
+				e.releaseStored(pool)
 			}
-			continue
 		}
-		e.releaseStored(pool)
+		st.brakeHold, st.brakeSince = e.brakeHold(pool, st.ledger, now, hold)
 	}
+}
+
+// updateBrake applies the storm-brake rule of one pass to next, the ledger
+// that the pass writes, and reports whether it changed next. at is the time
+// of the pass for the ledger, now the time for the hold.
+//
+// A start that no write stored (heldStart) is this process's view of the
+// episode, and it wins over the record as read:
+//
+//   - braked, no record: an episode starts (at, or the held start).
+//   - braked, an ended record: inside the hold, the episode goes on with its
+//     start, and the end goes. After the hold, a new episode starts at at,
+//     or the episode goes on when its start is held (a brake inside the
+//     hold that no write stored).
+//   - not braked, an ongoing record: the episode ends, and the hold starts.
+//     An ended record whose start is held ends again in the same way: the
+//     episode went on after the stored end.
+//   - not braked, no record, but a held start: the episode ends, and the
+//     record of the end carries that start.
+//   - not braked, an ended record: when the hold is over, the record goes.
+func (e *Executor) updateBrake(pool string, next *healLedger, braked bool, at, now time.Time, hold time.Duration) bool {
+	held, isHeld := e.heldStart(pool)
+	b := next.Brake
+	switch {
+	case braked && b == nil:
+		next.Brake = &ledgerBrake{At: e.heldSince(heldBrake, pool, at)}
+		return true
+	case braked && !b.Ended.IsZero():
+		if left, _ := e.brakeHold(pool, next, now, hold); left > 0 {
+			b.Ended = time.Time{}
+		} else {
+			next.Brake = &ledgerBrake{At: e.heldSince(heldBrake, pool, at)}
+		}
+		return true
+	case braked:
+		return false
+	case b == nil && isHeld:
+		next.Brake = &ledgerBrake{At: held, Ended: e.brakeEndedAt(pool, held, at)}
+		e.log.Info("heal: storm brake ended; the pool holds for unhealthyAfter", "pool", pool, "hold", hold.String())
+		return true
+	case b == nil:
+		return false
+	case b.Ended.IsZero(), isHeld && held.Equal(b.At):
+		b.Ended = e.brakeEndedAt(pool, b.At, at)
+		e.log.Info("heal: storm brake ended; the pool holds for unhealthyAfter", "pool", pool, "hold", hold.String())
+		return true
+	}
+	if left, _ := e.brakeHold(pool, next, now, hold); left > 0 {
+		return false
+	}
+	next.Brake = nil
+	e.log.Info("heal: the hold after a storm brake is over", "pool", pool)
+	return true
+}
+
+// brakeEnd is the end of a storm-brake episode as this process first saw it:
+// the start of the episode and its end as the ledger holds them (which name
+// the episode), and the time on this process's clock from which the hold
+// counts.
+type brakeEnd struct {
+	start time.Time
+	ended time.Time
+	from  time.Time
+}
+
+// brakeHold returns the rest of the hold of the pool after the end of its
+// storm-brake episode (0 = no hold), and the start of the episode. The hold
+// lasts hold (unhealthyAfter) after the end.
+//
+// The first pass of this process that sees the end (the pass that ends the
+// episode, or the first read of an ended record after a restart or a lease
+// handover) counts the time since the end on the wall clock, at most hold.
+// An end after now (the clock of the writer was ahead) counts as now. From
+// then on the hold counts on this process's clock (monotonic in
+// production), so a step of the wall clock does not end it early. A restart
+// thus keeps the rest of the hold.
+func (e *Executor) brakeHold(pool string, l *healLedger, now time.Time, hold time.Duration) (time.Duration, time.Time) {
+	if l == nil || l.Brake == nil || l.Brake.Ended.IsZero() {
+		delete(e.brakeEnds, pool)
+		return 0, time.Time{}
+	}
+	b := l.Brake
+	m, ok := e.brakeEnds[pool]
+	if !ok || !m.start.Equal(b.At) || !m.ended.Equal(b.Ended) {
+		since := min(max(now.Sub(b.Ended), 0), hold)
+		m = brakeEnd{start: b.At, ended: b.Ended, from: now.Add(-since)}
+		e.brakeEnds[pool] = m
+	}
+	return max(hold-now.Sub(m.from), 0), b.At
+}
+
+// brakeEndedAt returns the end of the episode that starts at start as this
+// process first saw it, or at for an end that it did not see yet. So a
+// failed write of the end does not move the end that the ledger gets later.
+func (e *Executor) brakeEndedAt(pool string, start, at time.Time) time.Time {
+	if m, ok := e.brakeEnds[pool]; ok && m.start.Equal(start) {
+		return m.ended
+	}
+	return at
+}
+
+// heldStart returns the start of the storm-brake episode of the pool that a
+// failed ledger write did not store, if there is one.
+func (e *Executor) heldStart(pool string) (time.Time, bool) {
+	t, ok := e.unstored[unstoredEvent{heldBrake, pool}]
+	return t, ok
 }
 
 // unstoredEvent names an event of a pool whose start heldSince keeps while
@@ -938,6 +1071,10 @@ func (e *Executor) decideHeal(c healCandidate, st *poolHealState, in *healPassIn
 		return refuse(state.HealStormBrake,
 			fmt.Sprintf("unhealthy count %d in pool %s exceeds maxUnhealthy %d: refusing (possible outage)",
 				st.candidates, c.pool, in.pol.MaxUnhealthy), since)
+	case st.brakeHold > 0:
+		return wait(state.HealStormBrake,
+			fmt.Sprintf("waiting: the storm brake of pool %s ended; the pool waits unhealthyAfter (%s) after the end, so that the machines of the outage serve again first; next remediation allowed in %s",
+				c.pool, in.unhealthyAfter, st.brakeHold.Truncate(time.Second)), st.brakeSince)
 	case in.bounds.refuseEverything != "":
 		return refuse(state.HealOutage, in.bounds.refuseEverything, none)
 	case in.bounds.refusePool[c.pool] != "":
