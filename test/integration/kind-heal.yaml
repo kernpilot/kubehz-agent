@@ -1,0 +1,11 @@
+# A kind cluster for the integration tests: one control-plane node and two
+# workers. heal_test.go binds a Machine to each worker and pauses the
+# container of one of them; the other tests run on this cluster too.
+#
+#   kind create cluster --name kubehz-agent-it --config test/integration/kind-heal.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
