@@ -190,6 +190,9 @@ type Executor struct {
 	// clampedHeals holds, for a ledger heal with a time after now, the time
 	// at which this process first read it (heal_ledger.go settleLedger).
 	clampedHeals map[clampKey]time.Time
+	// brakeEnds holds, per pool, the end of its storm-brake episode as this
+	// process first saw it, on its own clock (heal.go brakeHold).
+	brakeEnds map[string]brakeEnd
 	// evictionTimeout is how long a heal-deleted Machine may sit deleting
 	// before the unwedge fires (KUBEHZ_HEAL_EVICTION_TIMEOUT_SECONDS).
 	evictionTimeout time.Duration
@@ -253,6 +256,7 @@ func New(dyn dynamic.Interface, store *actions.Store, opts Options) *Executor {
 		rollNoted:         make(map[string]string),
 		unstored:          make(map[unstoredEvent]time.Time),
 		clampedHeals:      make(map[clampKey]time.Time),
+		brakeEnds:         make(map[string]brakeEnd),
 		evictionTimeout:   opts.EvictionTimeout,
 		machineTypeWarned: make(map[string]string),
 	}

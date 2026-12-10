@@ -398,6 +398,12 @@ How they work, truthfully:
      `maxUnhealthy` deletes *nothing* in that pool and reports every candidate
      of it `failed` (reason `storm-brake`). The detail says "unhealthy count N
      in pool P exceeds maxUnhealthy M" and "refusing (possible outage)".
+     When the episode ends, the pool **holds for `unhealthyAfterSeconds`**:
+     the machines of an outage serve again one by one, and the last of them
+     gets the same time as a new failure before the agent replaces it. The
+     hold reports the episode as `pending` (reason `storm-brake`, the same
+     since). The heal ledger keeps the end, so a restart keeps the rest of
+     the hold. A brake inside the hold continues the episode.
    - At most `maxUnhealthy` disruptions of a pool in flight (any machine of
      the pool that is already deleting counts).
    - A per-pool `cooldownSeconds`, **never below 5 minutes** whatever the
@@ -436,7 +442,7 @@ How they work, truthfully:
      60 s agent-side.
 
    **The heal ledger.** The pool state that must survive a restart (the
-   recent heals, a freeze, the start of a storm-brake episode) is one
+   recent heals, a freeze, a storm-brake episode and its end) is one
    annotation on the pool's MachineDeployment, `kubehz.dev/heal-ledger`
    (JSON). The agent writes a heal into it *before* it deletes the Machine:
    when the write fails, nothing is deleted. When the apiserver refuses the
