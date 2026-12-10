@@ -255,6 +255,12 @@ type poolHealState struct {
 	inFlight   int
 	rolling    string // "" = no roll; otherwise the wait detail
 	rollNote   string // a roll that does not hold healing back (paused, stalled); "" = none
+
+	// changed: a ledger write of this pass met a conflict, and the pass
+	// read the pool again (rereadPool). The roll state and the counts above
+	// come from the first list of the pass, so the pass heals nothing more
+	// in the pool; the next pass decides on a new list.
+	changed bool
 }
 
 // rollCount is what the machines of one pool say about a roll to the kubelet
@@ -306,8 +312,11 @@ func (r *rollCount) add(m *unstructured.Unstructured) {
 }
 
 // rollWatch follows the roll of one pool across passes, on this process's
-// clock: the version of the template, the counts of the last pass, and when
-// the roll last made progress (one more machine done, or one fewer behind).
+// clock: the version of the template, the most machines done and the fewest
+// machines behind that a pass saw (the watermarks), and when the roll last
+// made progress (a new watermark). A machine that goes and comes back (a
+// heal of a machine at the version, and its replacement) moves no watermark,
+// so it is no progress.
 type rollWatch struct {
 	to       string
 	done     int
@@ -554,6 +563,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 func (e *Executor) poolHealStates(mds []unstructured.Unstructured, machineList []unstructured.Unstructured,
 	resolver *machines.PoolResolver, startupTimeout time.Duration, now time.Time) map[string]*poolHealState {
 	pools := make(map[string]*poolHealState, len(mds))
+	seen := make(map[clampKey]bool)
 	for i := range mds {
 		name := mds[i].GetName()
 		md := resolver.MD(name)
@@ -563,7 +573,7 @@ func (e *Executor) poolHealStates(mds []unstructured.Unstructured, machineList [
 		st := &poolHealState{md: md, healable: !isControlPlane(md) && !hasAutoscalerKey(md)}
 		st.ledger, st.ledgerErr = readHealLedger(md)
 		if st.ledger != nil {
-			st.ledger.settle(now)
+			e.settleLedger(name, st.ledger, now, seen)
 		}
 		pools[name] = st
 	}
@@ -613,6 +623,18 @@ func (e *Executor) poolHealStates(mds []unstructured.Unstructured, machineList [
 			delete(e.unstored, ev)
 		}
 	}
+	// The heals of a pool that is gone count no more: its ledger is gone
+	// with its MachineDeployment too.
+	for pool := range e.ownHeals {
+		if pools[pool] == nil {
+			delete(e.ownHeals, pool)
+		}
+	}
+	for k := range e.clampedHeals {
+		if !seen[k] {
+			delete(e.clampedHeals, k)
+		}
+	}
 	return pools
 }
 
@@ -658,7 +680,7 @@ func (e *Executor) rollState(pool string, md *unstructured.Unstructured, r *roll
 		if r.done > w.done || r.behind < w.behind {
 			w.progress = now
 		}
-		w.done, w.behind = r.done, r.behind
+		w.done, w.behind = max(w.done, r.done), min(w.behind, r.behind)
 		if now.Sub(w.progress) >= maxRollStall {
 			note = fmt.Sprintf("the roll of pool %s to kubelet %s made no progress for %s; healing does not wait for it any more",
 				pool, r.to, maxRollStall)
@@ -746,7 +768,10 @@ func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*pool
 				st.ledger = held
 			}
 		} else {
-			e.releaseStored(c.pool)
+			// Only the freeze: this write started from the ledger as read,
+			// which does not hold a brake start that an earlier pass could
+			// not store. The second loop stores that one.
+			e.releaseSince(heldFreeze, c.pool)
 		}
 		e.log.Warn("heal: a replacement did not join; pool frozen",
 			"pool", c.pool, "machine", c.machineName, "healed", h.Machine)
@@ -917,6 +942,10 @@ func (e *Executor) decideHeal(c healCandidate, st *poolHealState, in *healPassIn
 		return refuse(state.HealOutage, in.bounds.refuseEverything, none)
 	case in.bounds.refusePool[c.pool] != "":
 		return refuse(state.HealOutage, in.bounds.refusePool[c.pool], none)
+	case st.changed:
+		return wait(state.HealLedger,
+			fmt.Sprintf("waiting: MachineDeployment %s changed during this pass (another agent replica or an edit); the next pass decides again",
+				c.pool), none)
 	case st.rolling != "":
 		return wait(state.HealRoll, st.rolling, none)
 	case st.inFlight >= in.pol.MaxUnhealthy:
@@ -1261,8 +1290,14 @@ func (e *Executor) remediate(ctx context.Context, revision int, c healCandidate,
 // conflict, too many requests). Any other error (a timeout, a dropped
 // connection, a 5xx such as a webhook that did not answer) leaves the result
 // open: the apiserver can have deleted the Machine. NotFound is no failure
-// here: the Machine is gone.
+// here: the Machine is gone. A status code that the apiserver did not send
+// (a proxy or a gateway answered with a body that is no Status, see
+// IsUnexpectedServerError) is no refusal either: the request can have
+// reached the apiserver.
 func deleteRefused(err error) bool {
+	if apierrors.IsUnexpectedServerError(err) {
+		return false
+	}
 	return apierrors.IsBadRequest(err) || apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) ||
 		apierrors.IsMethodNotSupported(err) || apierrors.IsInvalid(err) || apierrors.IsConflict(err) ||
 		apierrors.IsTooManyRequests(err)
@@ -1301,18 +1336,29 @@ func (e *Executor) ownHealsWithin(pool string, now time.Time, window time.Durati
 	return out
 }
 
-// budgetTimes returns the heal times one hourly budget counts: the ledger's
-// (oldest first), or this process's own when it has more. The ledger holds
-// the heals of earlier processes and of other replicas; this process's own
-// list holds its heals on the monotonic clock, which a forward step of the
-// wall clock does not age.
+// budgetTimes returns the heal times one hourly budget counts, oldest first.
+// The ledger holds the heals of earlier processes and of other replicas;
+// this process's own list holds its heals on the monotonic clock, which a
+// forward step of the wall clock does not age. The two lists are matched
+// from the newest heal back, and each place takes the later time, or the
+// own time when they are equal (it carries the monotonic reading). So the
+// budget counts the longer list, and a partial step of the wall clock does
+// not make its wait shorter.
 func budgetTimes(ledger []ledgerHeal, own []time.Time) []time.Time {
-	if len(own) > len(ledger) {
-		return own
-	}
-	out := make([]time.Time, len(ledger))
-	for i, h := range ledger {
-		out[i] = h.At
+	n := max(len(ledger), len(own))
+	out := make([]time.Time, n)
+	for i := 1; i <= n; i++ {
+		var t time.Time
+		haveOwn := i <= len(own)
+		if haveOwn {
+			t = own[len(own)-i]
+		}
+		if i <= len(ledger) {
+			if l := ledger[len(ledger)-i].At; !haveOwn || l.After(t) {
+				t = l
+			}
+		}
+		out[n-i] = t
 	}
 	return out
 }

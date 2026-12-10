@@ -407,14 +407,25 @@ How they work, truthfully:
      backoff), up to 6 hours.
    - **Hourly budgets**, agent constants that no document can raise: at most
      2 heals per pool and 4 per cluster in one hour. Then healing pauses
-     (reason `budget` or `cluster-budget`) until the hour is over.
+     (reason `budget` or `cluster-budget`) until the hour is over. The
+     budgets and the backoff also count the heals of the running agent on
+     its monotonic clock, so a step of the wall clock does not end a pause
+     early.
    - **A replacement that does not join freezes its pool.** The agent does not
      delete it and buy another server. Nothing in the pool is deleted until
      every machine of it serves again, or until you remove the heal ledger
      (see below). Reason `frozen`.
    - **A pool that rolls waits.** While a machine of the pool declares a
      kubelet version other than the pool template's (a worker upgrade),
-     healing does not touch the pool (reason `roll`).
+     healing does not touch the pool (reason `roll`). The wait goes on until
+     every machine runs that version with a joined node. A new machine that
+     does not join within `nodeStartupTimeoutSeconds` ends the wait: it is a
+     heal candidate. A paused MachineDeployment (`spec.paused`) does not
+     roll, so healing does not wait for it. A roll without progress for 2
+     hours stops holding healing back. In both cases the heal report says
+     why. **Known limit:** the agent sees only kubelet rolls. A roll for
+     another change of the pool template (an image, a server type, a label)
+     that keeps the kubelet version does not hold healing back.
    - The agent refuses autoscaler-owned pools and unowned machines. An
      unhealthy worker node that no Machine backs (a static worker) is
      reported (reason `static-worker`, target = the node): the agent cannot
@@ -428,13 +439,22 @@ How they work, truthfully:
    recent heals, a freeze, the start of a storm-brake episode) is one
    annotation on the pool's MachineDeployment, `kubehz.dev/heal-ledger`
    (JSON). The agent writes a heal into it *before* it deletes the Machine:
-   when the write fails, nothing is deleted. It writes the annotation only
-   when that state changes. The annotation is metadata, so it starts no
-   roll. To reset the healing state of a pool (for example, to end a freeze
-   after you fixed its cause), remove the annotation:
+   when the write fails, nothing is deleted. When the apiserver refuses the
+   delete, the agent removes the heal again. When the result of the delete
+   is unknown (a timeout, a dropped connection, a 5xx, or a status code that
+   a proxy sent and not the apiserver), the heal stays and counts, because
+   the apiserver can have deleted the Machine. Each write
+   carries the `resourceVersion` of the MachineDeployment, so two agent
+   replicas (during a lease handover) never overwrite each other's heals;
+   after a conflict the agent reads the pool again and decides on the next
+   poll. It writes the annotation only when that state changes. The
+   annotation is metadata, so it starts no roll. To reset the healing state
+   of a pool (for example, to end a freeze after you fixed its cause),
+   remove the annotation:
    `kubectl -n kube-system annotate machinedeployment <pool> kubehz.dev/heal-ledger-`.
-   An annotation that the agent cannot read stops healing in its pool until
-   you remove it.
+   The heals of the running agent still count for the budgets and the
+   backoff until they are 6 hours old or the agent restarts. An annotation
+   that the agent cannot read stops healing in its pool until you remove it.
 
    Every heal report carries a `reason`, the `pool` and, for an event, a
    `since` (the start of the event, the same on every beat of it). The

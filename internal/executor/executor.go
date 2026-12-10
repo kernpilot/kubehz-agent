@@ -187,6 +187,9 @@ type Executor struct {
 	// failed ledger write did not store, so the next passes report the same
 	// since (heal.go heldSince).
 	unstored map[unstoredEvent]time.Time
+	// clampedHeals holds, for a ledger heal with a time after now, the time
+	// at which this process first read it (heal_ledger.go settleLedger).
+	clampedHeals map[clampKey]time.Time
 	// evictionTimeout is how long a heal-deleted Machine may sit deleting
 	// before the unwedge fires (KUBEHZ_HEAL_EVICTION_TIMEOUT_SECONDS).
 	evictionTimeout time.Duration
@@ -249,6 +252,7 @@ func New(dyn dynamic.Interface, store *actions.Store, opts Options) *Executor {
 		rollWatch:         make(map[string]*rollWatch),
 		rollNoted:         make(map[string]string),
 		unstored:          make(map[unstoredEvent]time.Time),
+		clampedHeals:      make(map[clampKey]time.Time),
 		evictionTimeout:   opts.EvictionTimeout,
 		machineTypeWarned: make(map[string]string),
 	}

@@ -215,6 +215,40 @@ func (l *healLedger) settle(now time.Time) {
 	l.prune(now)
 }
 
+// clampKey names one heal of a pool ledger as the annotation holds it.
+type clampKey struct {
+	pool    string
+	machine string
+	at      int64 // the heal time of the annotation, in Unix nanoseconds
+}
+
+// settleLedger is settle with this process's memory of the heal times after
+// now. Such a heal counts as at the time at which this process first read
+// it, on every pass: the heal was written before that read, so the waits
+// that start from it stay in full. Without the memory, the heal would count
+// as at now on each pass, and the since of a budget pause would move from
+// pass to pass (the api records each new since as a new event). seen
+// collects the heals of the pass, so that the caller can forget the others;
+// it can be nil.
+func (e *Executor) settleLedger(pool string, l *healLedger, now time.Time, seen map[clampKey]bool) {
+	for i := range l.Heals {
+		h := &l.Heals[i]
+		k := clampKey{pool: pool, machine: h.Machine, at: h.At.UnixNano()}
+		if t, ok := e.clampedHeals[k]; ok {
+			h.At = t
+		} else if h.At.After(now) {
+			e.clampedHeals[k] = now
+			h.At = now
+		} else {
+			continue
+		}
+		if seen != nil {
+			seen[k] = true
+		}
+	}
+	l.settle(now)
+}
+
 // insertHealSorted inserts h into heals, which is sorted oldest first, and
 // keeps the order (the budget rules read the newest entries at the end).
 func insertHealSorted(heals []ledgerHeal, h ledgerHeal) []ledgerHeal {
@@ -334,8 +368,11 @@ func (e *Executor) storeLedger(ctx context.Context, st *poolHealState, next *hea
 // on them) and reads the current object and ledger of the pool st. When that
 // fails, the ledger of the pool is unknown for the rest of the pass, and the
 // pass refuses to heal the pool (ledgerErr), which is the conservative
-// direction.
+// direction. Either way the pool is marked changed: the rest of its state
+// (the roll, the counts) comes from the first list, so the pass deletes
+// nothing more in it.
 func (e *Executor) rereadPool(ctx context.Context, st *poolHealState, now time.Time) {
+	st.changed = true
 	name := st.md.GetName()
 	lctx, cancel := context.WithTimeout(ctx, callTimeout)
 	mds, err := machines.ListMachineDeployments(lctx, e.dyn, e.namespace)
@@ -356,7 +393,7 @@ func (e *Executor) rereadPool(ctx context.Context, st *poolHealState, now time.T
 	}
 	st.ledger, st.ledgerErr = readHealLedger(st.md)
 	if st.ledger != nil {
-		st.ledger.settle(now)
+		e.settleLedger(name, st.ledger, now, nil)
 	}
 }
 

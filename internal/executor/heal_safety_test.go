@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -100,6 +101,12 @@ func TestHeal_UncertainDeleteKeepsTheHeal(t *testing.T) {
 		"internal error":      apierrors.NewInternalError(errors.New("the admission webhook did not answer")),
 		"service unavailable": apierrors.NewServiceUnavailable("the apiserver is shutting down"),
 		"dropped connection":  errors.New("read tcp: connection reset by peer"),
+		// A proxy or a gateway answered, not the apiserver: the status code
+		// is no refusal of the apiserver.
+		"proxy forbidden": apierrors.NewGenericServerResponse(http.StatusForbidden, "delete", machinesGR, "pool-a-1",
+			"<html>denied by the proxy</html>", 0, true),
+		"proxy too many requests": apierrors.NewGenericServerResponse(http.StatusTooManyRequests, "delete", machinesGR, "pool-a-1",
+			"<html>slow down</html>", 0, true),
 	} {
 		t.Run(name, func(t *testing.T) {
 			dyn, nodes := threeMachinePool(selectorMDWithReplicas("pool-a", 3))
@@ -328,6 +335,55 @@ func TestHeal_LedgerConflictReadsTheOtherWritersState(t *testing.T) {
 	}
 }
 
+// A conflict in the middle of a pass: the end of a storm-brake episode meets
+// an edit of the MachineDeployment. The roll state and the counts of the
+// pass come from its first list, so the pass deletes nothing in the pool;
+// the next pass heals.
+func TestHeal_ConflictMidPassHealsNothingMoreInThePool(t *testing.T) {
+	ctx := context.Background()
+	md := withLedger(selectorMDWithReplicas("pool-a", 3), healLedger{Brake: &ledgerBrake{At: t0.Add(-30 * time.Minute)}})
+	md.SetResourceVersion("3")
+	dyn, nodes := threeMachinePool(md)
+	conflicted := false
+	dyn.PrependReactor("patch", "machinedeployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if conflicted {
+			return false, nil, nil
+		}
+		conflicted = true
+		obj, err := dyn.Tracker().Get(MachineDeploymentGVR, ns, "pool-a")
+		if err != nil {
+			return true, nil, err
+		}
+		edited := obj.(*unstructured.Unstructured).DeepCopy()
+		edited.SetResourceVersion("4")
+		if err := dyn.Tracker().Update(MachineDeploymentGVR, edited, ns); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(mdsGR, "pool-a", errors.New("the object has been modified"))
+	})
+	exec, store := newHealExecutor(dyn, nodes)
+	doc := healingDoc(4, 1)
+
+	exec.Reconcile(ctx, doc)
+
+	if !machineExists(t, dyn, "pool-a-1") {
+		t.Fatalf("a machine was deleted in a pool that changed during the pass")
+	}
+	if a := findAction(t, store, "pool-a-1"); a.Status != state.ActionPending || a.Reason != state.HealLedger ||
+		!strings.Contains(a.Detail, "MachineDeployment pool-a changed during this pass") {
+		t.Errorf("action = %+v, want the wait for the next pass", a)
+	}
+
+	exec.now = func() time.Time { return t0.Add(time.Minute) }
+	exec.Reconcile(ctx, doc)
+	if machineExists(t, dyn, "pool-a-1") {
+		t.Errorf("the next pass did not heal")
+	}
+	if l := ledgerOf(t, dyn, "pool-a"); l.Brake != nil {
+		t.Errorf("the end of the brake episode is not stored: %+v", l.Brake)
+	}
+}
+
 // CLOCKS: a heal time after now (an agent with a clock ahead wrote it, or
 // this clock stepped back) counts as now, and an old heal drops out. The
 // freeze and brake times are the since of an event and stay.
@@ -370,6 +426,52 @@ func TestHeal_FutureLedgerHealCountsAsNow(t *testing.T) {
 	}
 }
 
+// A ledger heal after now counts as at the time this process first read
+// it, on every pass: the budget pause that it starts keeps one since, so
+// the api records one event and not one per beat.
+func TestHeal_FutureLedgerHealKeepsItsFirstTime(t *testing.T) {
+	ctx := context.Background()
+	md := withLedger(selectorMDWithReplicas("pool-a", 3), healLedger{Heals: []ledgerHeal{
+		{Machine: "pool-a-0", At: t0.Add(-30 * time.Minute)},
+		{Machine: "pool-a-9", At: t0.Add(20 * time.Minute)},
+	}})
+	dyn, nodes := threeMachinePool(md)
+	exec, store := newHealExecutor(dyn, nodes)
+	doc := healingDoc(4, 1)
+	since := t0.UTC().Format(time.RFC3339)
+
+	exec.Reconcile(ctx, doc)
+	if a := findAction(t, store, "pool-a-1"); a.Reason != state.HealBudget || a.Since != since {
+		t.Fatalf("at t0: action = %+v, want the budget pause since %s", a, since)
+	}
+
+	exec.now = func() time.Time { return t0.Add(5 * time.Minute) }
+	exec.Reconcile(ctx, doc)
+	if a := findAction(t, store, "pool-a-1"); a.Reason != state.HealBudget || a.Since != since ||
+		!strings.Contains(a.Detail, "next remediation allowed in 25m0s") {
+		t.Errorf("at +5m: action = %+v, want the same since %s and 25m0s to wait", a, since)
+	}
+	if len(exec.clampedHeals) != 1 {
+		t.Errorf("clamped heals = %v, want the one heal after now", exec.clampedHeals)
+	}
+
+	// A user removes the ledger: the memory of the heal goes too.
+	obj, err := dyn.Tracker().Get(MachineDeploymentGVR, ns, "pool-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset := obj.(*unstructured.Unstructured).DeepCopy()
+	reset.SetAnnotations(nil)
+	if err := dyn.Tracker().Update(MachineDeploymentGVR, reset, ns); err != nil {
+		t.Fatal(err)
+	}
+	exec.now = func() time.Time { return t0.Add(10 * time.Minute) }
+	exec.Reconcile(ctx, doc)
+	if len(exec.clampedHeals) != 0 {
+		t.Errorf("clamped heals = %v after the ledger was removed, want none", exec.clampedHeals)
+	}
+}
+
 func TestInsertHealSorted(t *testing.T) {
 	at := func(m int) ledgerHeal { return ledgerHeal{At: t0.Add(time.Duration(m) * time.Minute)} }
 	got := []ledgerHeal{at(1), at(3)}
@@ -408,6 +510,13 @@ func TestHeal_OwnHealsHoldTheBudgetsAndTheBackoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dyn, nodes := threeMachinePool(selectorMDWithReplicas("pool-a", 3))
+			// The pools of the seeded heals exist (the heals of a pool that
+			// is gone count no more).
+			for _, pool := range []string{"pool-b", "pool-c"} {
+				if err := dyn.Tracker().Add(selectorMDWithReplicas(pool, 1)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			exec, store := newHealExecutor(dyn, nodes)
 			for pool, agos := range tc.own {
 				for _, ago := range agos {
@@ -479,6 +588,71 @@ func TestHeal_OwnHealsCountWhenTheLedgerTimesAge(t *testing.T) {
 	}
 	if a := findAction(t, store, "pool-a-c"); a.Reason != state.HealBudget {
 		t.Errorf("action = %+v, want the budget pause from this process's heals", a)
+	}
+}
+
+// The heals of a pool that is gone count no more: here four heals of it in
+// the last hour would use the cluster budget up.
+func TestHeal_OwnHealsOfAGonePoolCountNoMore(t *testing.T) {
+	dyn, nodes := threeMachinePool(selectorMDWithReplicas("pool-a", 3))
+	exec, store := newHealExecutor(dyn, nodes)
+	exec.ownHeals["pool-gone"] = []time.Time{
+		t0.Add(-50 * time.Minute), t0.Add(-45 * time.Minute), t0.Add(-40 * time.Minute), t0.Add(-35 * time.Minute),
+	}
+
+	exec.Reconcile(context.Background(), healingDoc(4, 1))
+
+	if _, ok := exec.ownHeals["pool-gone"]; ok {
+		t.Errorf("the heals of a pool that is gone are still counted: %v", exec.ownHeals)
+	}
+	if machineExists(t, dyn, "pool-a-1") {
+		t.Errorf("the heals of a pool that is gone used the cluster budget up: %+v", findAction(t, store, "pool-a-1"))
+	}
+}
+
+// budgetTimes matches the ledger and this process's heals from the newest
+// back and takes the later time at each place; on equal times the own one
+// (in production it carries the monotonic reading).
+func TestBudgetTimes(t *testing.T) {
+	at := func(d time.Duration) time.Time { return t0.Add(d) }
+	heals := func(ds ...time.Duration) []ledgerHeal {
+		var out []ledgerHeal
+		for _, d := range ds {
+			out = append(out, ledgerHeal{At: at(d)})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		ledger []ledgerHeal
+		own    []time.Time
+		want   []time.Time
+	}{
+		{"ledger only", heals(-50*time.Minute, -30*time.Minute), nil, []time.Time{at(-50 * time.Minute), at(-30 * time.Minute)}},
+		{"own only", nil, []time.Time{at(-40 * time.Minute)}, []time.Time{at(-40 * time.Minute)}},
+		{"a later own heal", heals(-50*time.Minute, -30*time.Minute), []time.Time{at(-20 * time.Minute)},
+			[]time.Time{at(-50 * time.Minute), at(-20 * time.Minute)}},
+		{"more own heals", heals(-50 * time.Minute), []time.Time{at(-45 * time.Minute), at(-20 * time.Minute)},
+			[]time.Time{at(-45 * time.Minute), at(-20 * time.Minute)}},
+		{"a later ledger heal", heals(-10 * time.Minute), []time.Time{at(-30 * time.Minute)}, []time.Time{at(-10 * time.Minute)}},
+	} {
+		got := budgetTimes(tc.ledger, tc.own)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+			continue
+		}
+		for i := range got {
+			if !got[i].Equal(tc.want[i]) {
+				t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+				break
+			}
+		}
+	}
+	// Equal times: the own one, told apart here by its location.
+	own := at(-30 * time.Minute).UTC()
+	ledger := []ledgerHeal{{At: own.In(time.FixedZone("plus-one", 3600))}}
+	if got := budgetTimes(ledger, []time.Time{own}); len(got) != 1 || got[0].Location() != time.UTC {
+		t.Errorf("equal times: got %v, want the own time", got)
 	}
 }
 
@@ -658,6 +832,68 @@ func TestHeal_StalledRollStopsHoldingHealing(t *testing.T) {
 	}
 }
 
+// A HEAL AFTER A STALL is no roll progress: the healed machine of the target
+// version goes, its replacement joins, and the most machines done is the
+// same as before. Healing does not wait for the stalled roll again.
+func TestHeal_AHealAfterAStallIsNoRollProgress(t *testing.T) {
+	ctx := context.Background()
+	dyn := fakeDyn(rollingPool(),
+		versionedMachine("pool-a-1", "pool-a", "v1.35.1", "w-1"),
+		versionedMachine("pool-a-2", "pool-a", "v1.34.2", "w-2"),
+		versionedMachine("pool-a-4", "pool-a", "v1.35.1", "w-4"),
+		versionedMachine("pool-a-5", "pool-a", "v1.35.1", "w-5"))
+	nodes := map[string]*corev1.Node{
+		"w-1": notReadyNode("w-1", corev1.ConditionFalse, t0.Add(-30*time.Minute), false),
+		"w-2": readyNode("w-2"), "w-4": readyNode("w-4"), "w-5": readyNode("w-5"),
+	}
+	exec, store := newHealExecutor(dyn, nil)
+	exec.nodes = func() ([]*corev1.Node, error) {
+		var out []*corev1.Node
+		for _, name := range []string{"w-1", "w-2", "w-4", "w-5", "w-6"} {
+			if n := nodes[name]; n != nil {
+				out = append(out, n)
+			}
+		}
+		return out, nil
+	}
+	doc := healingDoc(4, 1)
+	pass := func(at time.Duration) {
+		exec.now = func() time.Time { return t0.Add(at) }
+		exec.Reconcile(ctx, doc)
+	}
+
+	pass(0)
+	if a := findAction(t, store, "pool-a-1"); a.Reason != state.HealRoll {
+		t.Fatalf("at t0: action = %+v, want the roll wait", a)
+	}
+	pass(2 * time.Hour)
+	if machineExists(t, dyn, "pool-a-1") {
+		t.Fatalf("precondition: the stalled roll still holds healing back")
+	}
+	delete(nodes, "w-1")
+	pass(2*time.Hour + 5*time.Minute)
+
+	// The replacement joins: as many machines are done as before the heal.
+	replacement := versionedMachine("pool-a-6", "pool-a", "v1.35.1", "w-6")
+	replacement.SetCreationTimestamp(metav1.NewTime(t0.Add(2*time.Hour + time.Minute)))
+	if _, err := dyn.Resource(machines.MachineGVR).Namespace(ns).Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	nodes["w-6"] = readyNode("w-6")
+	pass(2*time.Hour + 10*time.Minute)
+
+	// Another node of the pool fails. The last pass is after the cooldown
+	// and the backoff of the first heal.
+	nodes["w-4"] = notReadyNode("w-4", corev1.ConditionFalse, t0.Add(2*time.Hour+10*time.Minute), false)
+	pass(2*time.Hour + 45*time.Minute)
+	if a := findAction(t, store, "pool-a-4"); a.Reason == state.HealRoll {
+		t.Fatalf("action = %+v: the heal and its replacement counted as roll progress", a)
+	}
+	if machineExists(t, dyn, "pool-a-4") {
+		t.Errorf("pool-a-4 was not healed: %+v", findAction(t, store, "pool-a-4"))
+	}
+}
+
 // THE TAIL OF A ROLL: no machine declares the old version any more, but new
 // machines have not joined yet. Healing waits; one more joined machine is
 // progress; when every machine serves, healing acts.
@@ -812,6 +1048,58 @@ func TestHeal_FailedBrakeWriteKeepsTheSince(t *testing.T) {
 	pass(t0.Add(time.Hour + 30*time.Minute))
 	if a := findAction(t, store, "pool-a-a"); a.Reason != state.HealStormBrake || a.Since != since(t0.Add(time.Hour+30*time.Minute)) {
 		t.Errorf("a later episode: action = %+v, want a new since", a)
+	}
+}
+
+// A stored freeze does not drop the start of a brake episode that an
+// earlier pass could not store: the freeze write starts from the ledger as
+// read, which does not hold that start.
+func TestHeal_StoredFreezeKeepsAHeldBrakeStart(t *testing.T) {
+	ctx := context.Background()
+	md := withLedger(selectorMDWithReplicas("pool-a", 6), healLedger{Heals: []ledgerHeal{
+		{Machine: "pool-a-old", Node: "w-old", At: t0.Add(-30 * time.Minute)},
+	}})
+	objs := []runtime.Object{md}
+	var nodes []*corev1.Node
+	for i := 0; i < 6; i++ {
+		name := string(rune('a' + i))
+		objs = append(objs, workerMachine("pool-a-"+name, "pool-a", "w-"+name, t0.Add(-2*time.Hour)))
+		if i < 3 {
+			nodes = append(nodes, notReadyNode("w-"+name, corev1.ConditionFalse, t0.Add(-time.Duration(60-10*i)*time.Minute), false))
+			continue
+		}
+		nodes = append(nodes, readyNode("w-"+name))
+	}
+	dyn := fakeDyn(objs...)
+	failing := true
+	dyn.PrependReactor("patch", "machinedeployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failing {
+			return true, nil, errors.New("the apiserver did not answer")
+		}
+		return false, nil, nil
+	})
+	exec, _ := newHealExecutor(dyn, nodes)
+	doc := healingDoc(4, 1)
+
+	// Pass 1: the brake write fails, and the start t0 is held.
+	exec.Reconcile(ctx, doc)
+
+	// Pass 2: the writes work again, and the replacement of the old heal did
+	// not join. The first loop stores the freeze, the second the brake.
+	failing = false
+	if _, err := dyn.Resource(machines.MachineGVR).Namespace(ns).Create(ctx,
+		workerMachine("pool-a-r", "pool-a", "", t0.Add(-25*time.Minute)), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	exec.now = func() time.Time { return t0.Add(5 * time.Minute) }
+	exec.Reconcile(ctx, doc)
+
+	l := ledgerOf(t, dyn, "pool-a")
+	if l.Frozen == nil || l.Frozen.Machine != "pool-a-r" {
+		t.Fatalf("precondition: the freeze is not stored: %+v", l)
+	}
+	if l.Brake == nil || !l.Brake.At.Equal(t0) {
+		t.Errorf("brake = %+v, want the held start t0", l.Brake)
 	}
 }
 
