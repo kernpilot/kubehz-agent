@@ -160,6 +160,8 @@ func TestHeal_ReplacementThatNeverJoinsFreezesThePool(t *testing.T) {
 // FREEZE needs a ledger heal before the machine: a machine that was there
 // before the heal (here: one that never joined, created three minutes before
 // it) is not the heal's replacement, and the skew allows two minutes only.
+// A machine created more than the window after the heal (a later scale-up)
+// is not its replacement either.
 func TestHealLedger_ReplacementOf(t *testing.T) {
 	l := healLedger{Heals: []ledgerHeal{{Machine: "m-1", At: t0}}}
 	for _, tc := range []struct {
@@ -170,8 +172,11 @@ func TestHealLedger_ReplacementOf(t *testing.T) {
 		{t0, true},
 		{t0.Add(-time.Minute), true}, // inside the clock skew
 		{t0.Add(-3 * time.Minute), false},
+		{t0.Add(time.Hour), true}, // the end of the window
+		{t0.Add(time.Hour + time.Second), false},
+		{t0.Add(3 * time.Hour), false},
 	} {
-		if _, got := l.replacementOf(tc.created); got != tc.want {
+		if _, got := l.replacementOf(tc.created, time.Hour); got != tc.want {
 			t.Errorf("replacementOf(%s) = %v, want %v", tc.created.Sub(t0), got, tc.want)
 		}
 	}

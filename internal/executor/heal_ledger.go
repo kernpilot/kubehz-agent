@@ -2,7 +2,10 @@
 // restart. It is one annotation on the pool's MachineDeployment, written with
 // the same merge-patch verb the scaling and upgrade loops use. The agent
 // keeps no other durable state, so a user resets a pool's healing state by
-// removing the annotation.
+// removing the annotation. A running agent also counts its own heals of the
+// last six hours in memory for the budgets and the backoff (heal.go
+// budgetTimes), so after a removal those still hold until they age out or
+// the agent restarts.
 //
 // What the ledger holds:
 //
@@ -10,9 +13,12 @@
 //     and time), the input of the backoff, the hourly budget and the freeze
 //     rule. A node that a heal names is not a static worker (see heal.go). The
 //     agent writes the entry BEFORE it deletes the Machine. If the write
-//     fails, nothing is deleted. If the delete then fails, the agent removes
-//     the entry again (when that write fails too, the entry stays, which is
-//     the conservative direction).
+//     fails, nothing is deleted. If the apiserver then refuses the delete
+//     (see deleteRefused), the agent removes the entry again. A delete whose
+//     result is unknown (a timeout, a dropped connection, a 5xx) keeps the
+//     entry, because the apiserver can have deleted the Machine. When the
+//     removal fails too, the entry stays, which is the conservative
+//     direction.
 //   - frozen: set when a replacement does not join. The pool is not healed
 //     again until every one of its machines serves, or a user removes the
 //     annotation.
@@ -23,7 +29,17 @@
 // The agent writes the annotation only when the state changes (a heal, a
 // freeze, an unfreeze, a brake start or end), never on a pass that only
 // reads. The value is small: heals older than healBackoffWindow go, and at
-// most maxLedgerHeals entries stay.
+// most maxLedgerHeals entries stay. A pass also drops them when it reads the
+// ledger (settle), so an old heal has no effect even when nothing was
+// written since.
+//
+// Each write carries the resourceVersion of the MachineDeployment that the
+// pass listed. When the object changed since (a second agent replica during
+// a lease handover, a user edit, a scale or upgrade patch), the apiserver
+// refuses the write with a conflict. The pass then lists the pool again,
+// reads the current ledger and does not make the change; the next pass
+// decides on the current state. Two writers can thus never overwrite each
+// other's heals, so they cannot go past the budgets together.
 package executor
 
 import (
@@ -33,6 +49,7 @@ import (
 	"sort"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -166,13 +183,46 @@ func (l *healLedger) lastHeal() time.Time {
 // replacementOf reports whether a Machine created at created is the
 // replacement of a ledger heal: created at most replacementSkew before a
 // heal, or after it.
-func (l *healLedger) replacementOf(created time.Time) (ledgerHeal, bool) {
+//
+// The relation has an upper bound too: the Machine must be created at most
+// window after the heal. machine-controller creates a replacement soon after
+// the delete, so a machine that comes much later (a scale-up) is not one,
+// and its failure to join does not freeze the pool.
+func (l *healLedger) replacementOf(created time.Time, window time.Duration) (ledgerHeal, bool) {
 	for _, h := range l.Heals {
-		if !created.Before(h.At.Add(-replacementSkew)) {
+		if !created.Before(h.At.Add(-replacementSkew)) && !created.After(h.At.Add(window)) {
 			return h, true
 		}
 	}
 	return ledgerHeal{}, false
+}
+
+// settle readies a ledger that a pass read from the cluster for decisions at
+// now. A heal time after now counts as now: the clock of the agent that wrote
+// it was ahead, or this clock stepped back. Such a heal then sorts before a
+// heal of this pass, and every wait that it starts runs in full from now (a
+// clock that steps back never makes a backoff shorter, and the clamp keeps it
+// from growing without bound). Then prune drops the heals outside
+// healBackoffWindow, so an old heal neither freezes the pool on a later
+// machine nor hides a static worker. The freeze and brake times stay as they
+// are: they are the since of an event and must not move.
+func (l *healLedger) settle(now time.Time) {
+	for i := range l.Heals {
+		if l.Heals[i].At.After(now) {
+			l.Heals[i].At = now
+		}
+	}
+	l.prune(now)
+}
+
+// insertHealSorted inserts h into heals, which is sorted oldest first, and
+// keeps the order (the budget rules read the newest entries at the end).
+func insertHealSorted(heals []ledgerHeal, h ledgerHeal) []ledgerHeal {
+	i := sort.Search(len(heals), func(i int) bool { return heals[i].At.After(h.At) })
+	heals = append(heals, ledgerHeal{})
+	copy(heals[i+1:], heals[i:])
+	heals[i] = h
+	return heals
 }
 
 // healBackoff is the wait after a pool's last heal when the pool had n heals
@@ -211,9 +261,11 @@ func readHealLedger(md *unstructured.Unstructured) (*healLedger, error) {
 }
 
 // writeHealLedger stores the ledger on the pool's MachineDeployment: a merge
-// patch of the one annotation (null removes it when the ledger is empty).
-// On success the annotation of the listed object is updated too, so the rest
-// of the pass reads what it wrote.
+// patch of the one annotation (null removes it when the ledger is empty),
+// with the resourceVersion of md as a precondition. On success md becomes the
+// patched object, so the rest of the pass reads what it wrote and its next
+// write carries the new resourceVersion. A conflict is returned as it is;
+// storeLedger handles it.
 func (e *Executor) writeHealLedger(ctx context.Context, md *unstructured.Unstructured, l *healLedger, now time.Time) error {
 	l.prune(now)
 	var value any
@@ -225,20 +277,28 @@ func (e *Executor) writeHealLedger(ctx context.Context, md *unstructured.Unstruc
 		}
 		value = string(b)
 	}
-	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"annotations": map[string]any{HealLedgerAnnotation: value},
-		},
-	})
+	meta := map[string]any{
+		"annotations": map[string]any{HealLedgerAnnotation: value},
+	}
+	// The precondition. Without a resourceVersion (an object that never had
+	// one) the patch is unconditional, as before.
+	if rv := md.GetResourceVersion(); rv != "" {
+		meta["resourceVersion"] = rv
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": meta})
 	if err != nil {
 		return fmt.Errorf("marshal the heal ledger patch: %w", err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, callTimeout)
-	_, err = e.dyn.Resource(machines.MachineDeploymentGVR).Namespace(e.namespace).Patch(
+	got, err := e.dyn.Resource(machines.MachineDeploymentGVR).Namespace(e.namespace).Patch(
 		pctx, md.GetName(), types.MergePatchType, patch, metav1.PatchOptions{FieldManager: FieldManager})
 	cancel()
 	if err != nil {
 		return err
+	}
+	if got != nil && got.GetName() == md.GetName() {
+		md.Object = got.Object
+		return nil
 	}
 	ann := md.GetAnnotations()
 	if ann == nil {
@@ -251,6 +311,53 @@ func (e *Executor) writeHealLedger(ctx context.Context, md *unstructured.Unstruc
 	}
 	md.SetAnnotations(ann)
 	return nil
+}
+
+// storeLedger writes next as the ledger of the pool st. On success the pass
+// reads next. On a conflict (the MachineDeployment changed since the pass
+// listed it) the pool is read again (rereadPool) and the change is not made:
+// the pass reads the current ledger, and the next pass decides again. On any
+// other error the pass keeps the ledger it had. The caller decides what a
+// failed write means for the rest of the pass.
+func (e *Executor) storeLedger(ctx context.Context, st *poolHealState, next *healLedger, now time.Time) error {
+	err := e.writeHealLedger(ctx, st.md, next, now)
+	switch {
+	case err == nil:
+		st.ledger, st.ledgerErr = next, nil
+	case apierrors.IsConflict(err):
+		e.rereadPool(ctx, st, now)
+	}
+	return err
+}
+
+// rereadPool lists the MachineDeployments again (the agent has list, not get,
+// on them) and reads the current object and ledger of the pool st. When that
+// fails, the ledger of the pool is unknown for the rest of the pass, and the
+// pass refuses to heal the pool (ledgerErr), which is the conservative
+// direction.
+func (e *Executor) rereadPool(ctx context.Context, st *poolHealState, now time.Time) {
+	name := st.md.GetName()
+	lctx, cancel := context.WithTimeout(ctx, callTimeout)
+	mds, err := machines.ListMachineDeployments(lctx, e.dyn, e.namespace)
+	cancel()
+	if err == nil {
+		err = fmt.Errorf("MachineDeployment %s is gone", name)
+		for i := range mds {
+			if mds[i].GetName() == name {
+				st.md.Object = mds[i].Object
+				err = nil
+				break
+			}
+		}
+	}
+	if err != nil {
+		st.ledger, st.ledgerErr = nil, fmt.Errorf("the MachineDeployment changed, and reading it again failed: %w", err)
+		return
+	}
+	st.ledger, st.ledgerErr = readHealLedger(st.md)
+	if st.ledger != nil {
+		st.ledger.settle(now)
+	}
 }
 
 // sinceText renders a ledger time for an action's Since field.

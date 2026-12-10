@@ -173,6 +173,20 @@ type Executor struct {
 	// then disabled for them, which is the conservative failure mode (a stuck
 	// teardown bills a zombie server; it never threatens availability).
 	healDeleted map[string]*healDeletion
+	// ownHeals: the heals of this process per pool inside the budget hour,
+	// on this process's clock (monotonic in production). The hourly budgets
+	// count these or the ledger's, whichever are more (heal.go budgetTimes).
+	ownHeals map[string][]time.Time
+	// rollWatch follows each pool's roll across passes, so that a roll
+	// without progress stops holding healing back (heal.go rollState);
+	// rollNoted is the last note logged per pool. In-memory: a restart starts
+	// the progress clock again, which only makes healing wait longer.
+	rollWatch map[string]*rollWatch
+	rollNoted map[string]string
+	// unstored holds the start of a freeze or a storm-brake episode that a
+	// failed ledger write did not store, so the next passes report the same
+	// since (heal.go heldSince).
+	unstored map[unstoredEvent]time.Time
 	// evictionTimeout is how long a heal-deleted Machine may sit deleting
 	// before the unwedge fires (KUBEHZ_HEAL_EVICTION_TIMEOUT_SECONDS).
 	evictionTimeout time.Duration
@@ -231,6 +245,10 @@ func New(dyn dynamic.Interface, store *actions.Store, opts Options) *Executor {
 		lastHeal:          make(map[string]time.Time),
 		rollFrom:          make(map[string]string),
 		healDeleted:       make(map[string]*healDeletion),
+		ownHeals:          make(map[string][]time.Time),
+		rollWatch:         make(map[string]*rollWatch),
+		rollNoted:         make(map[string]string),
+		unstored:          make(map[unstoredEvent]time.Time),
 		evictionTimeout:   opts.EvictionTimeout,
 		machineTypeWarned: make(map[string]string),
 	}

@@ -8,9 +8,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -505,12 +507,15 @@ func TestHeal_ServerGateRequiresBothBits(t *testing.T) {
 
 // A delete failure halts the pass (remaining candidates queue as pending) —
 // the §3 halt-on-failure discipline.
+// Here the apiserver refuses the delete (see
+// TestHeal_UncertainDeleteKeepsTheHeal for a delete whose result is unknown).
 func TestHeal_HaltsOnDeleteFailure(t *testing.T) {
 	dyn := fakeDyn(selectorMD("pool-a"), selectorMD("pool-b"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)),
 		workerMachine("pool-b-1", "pool-b", "w-2", t0.Add(-time.Hour)))
 	dyn.PrependReactor("delete", "machines", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("machines.cluster.k8s.io is forbidden")
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cluster.k8s.io", Resource: "machines"},
+			"pool-a-1", errors.New("no delete verb"))
 	})
 	// The two failures are STAGGERED on purpose: two nodes failing inside
 	// simultaneousFailureWindow is an outage signature and would be refused
@@ -530,8 +535,8 @@ func TestHeal_HaltsOnDeleteFailure(t *testing.T) {
 		t.Errorf("second action = %+v, want queued behind the failure", b)
 	}
 	// The heal went into the ledger before the delete, and came out again
-	// when the delete failed: a failed delete is no heal, and it uses no
-	// budget.
+	// when the apiserver refused the delete: a refused delete is no heal,
+	// and it uses no budget.
 	if l := ledgerOf(t, dyn, "pool-a"); len(l.Heals) != 0 {
 		t.Errorf("the ledger keeps the heal of a failed delete: %+v", l)
 	}
