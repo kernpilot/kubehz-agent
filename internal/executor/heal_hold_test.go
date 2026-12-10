@@ -556,3 +556,118 @@ func TestHeal_NewEpisodeOverAnOldRecordHolds(t *testing.T) {
 		})
 	}
 }
+
+// WRITES THAT NEVER STORE (no patch right, for example): the held start goes
+// when the hold is over, so a later outage is a new episode with a since of
+// its own. A heal still needs its ledger write first.
+func TestHeal_HeldStartGoesAfterTheHold(t *testing.T) {
+	dyn := outagePool(nil)
+	failing := failMDPatches(dyn)
+	*failing = true
+	nodes := theOutage()
+	pass, store := newHoldRun(dyn, &nodes)
+
+	pass(0)
+	nodes = lastDown()
+	pass(10 * time.Minute)
+	wantHold(t, "the end", findAction(t, store, "pool-a-a"), "5m0s")
+	pass(15 * time.Minute)
+	if a := findAction(t, store, "pool-a-a"); a.Reason != state.HealLedger || !machineExists(t, dyn, "pool-a-a") {
+		t.Errorf("after the hold: action = %+v, want the refusal of a heal that the ledger cannot record", a)
+	}
+
+	late := t0.Add(14 * time.Minute)
+	nodes = poolNodes(map[string]time.Time{"a": t0.Add(-time.Hour), "b": late, "c": late})
+	pass(20 * time.Minute)
+	if a := findAction(t, store, "pool-a-a"); a.Status != state.ActionFailed || a.Reason != state.HealStormBrake ||
+		a.Since != t0.Add(20*time.Minute).Format(time.RFC3339) {
+		t.Errorf("a later outage: action = %+v, want a new episode since t0+20m", a)
+	}
+}
+
+// otherReplicaStores makes the first patch of a MachineDeployment meet a
+// conflict: another agent replica stored the start of an episode at at.
+func otherReplicaStores(dyn *dynamicfake.FakeDynamicClient, at time.Time) {
+	done := false
+	dyn.PrependReactor("patch", "machinedeployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if done {
+			return false, nil, nil
+		}
+		done = true
+		obj, err := dyn.Tracker().Get(MachineDeploymentGVR, ns, "pool-a")
+		if err != nil {
+			return true, nil, err
+		}
+		other := withLedger(obj.(*unstructured.Unstructured).DeepCopy(), healLedger{Brake: &ledgerBrake{At: at}})
+		if err := dyn.Tracker().Update(MachineDeploymentGVR, other, ns); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(mdsGR, "pool-a", errors.New("the object has been modified"))
+	})
+}
+
+// TWO REPLICAS: another replica stores the start of the episode first, and
+// the brake write of this process meets a conflict. The stored start wins:
+// the end of the episode carries it, and the held start of this process
+// goes on the next pass that sees the stored episode.
+func TestHeal_StoredStartOfAnotherReplicaWins(t *testing.T) {
+	other := t0.Add(-5 * time.Minute)
+	start := func(t *testing.T) (*dynamicfake.FakeDynamicClient, *[]*corev1.Node, func(time.Duration), *actions.Store) {
+		t.Helper()
+		dyn := outagePool(nil)
+		otherReplicaStores(dyn, other)
+		nodes := theOutage()
+		pass, store := newHoldRun(dyn, &nodes)
+		pass(0)
+		if a := findAction(t, store, "pool-a-a"); a.Reason != state.HealStormBrake || a.Since != t0.Format(time.RFC3339) {
+			t.Fatalf("at t0: action = %+v, want the episode that this pass started", a)
+		}
+		return dyn, &nodes, pass, store
+	}
+	wantStoredHold := func(t *testing.T, dyn *dynamicfake.FakeDynamicClient, store *actions.Store) {
+		t.Helper()
+		if a := findAction(t, store, "pool-a-a"); a.Status != state.ActionPending || a.Reason != state.HealStormBrake ||
+			a.Since != other.Format(time.RFC3339) || !strings.Contains(a.Detail, "next remediation allowed in 5m0s") {
+			t.Errorf("the end: action = %+v, want the hold of the stored episode", a)
+		}
+		if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.At.Equal(other) || !l.Brake.Ended.Equal(t0.Add(2*time.Minute)) {
+			t.Errorf("brake = %+v, want the stored start and the end t0+2m", l.Brake)
+		}
+	}
+
+	t.Run("the brake ends on the next pass", func(t *testing.T) {
+		dyn, nodes, pass, store := start(t)
+		*nodes = lastDown()
+		pass(2 * time.Minute)
+		wantStoredHold(t, dyn, store)
+	})
+	t.Run("the brake goes on, then ends", func(t *testing.T) {
+		dyn, nodes, pass, store := start(t)
+		pass(time.Minute)
+		if a := findAction(t, store, "pool-a-a"); a.Reason != state.HealStormBrake || a.Since != other.Format(time.RFC3339) {
+			t.Errorf("at +1m: action = %+v, want the stored episode", a)
+		}
+		*nodes = lastDown()
+		pass(2 * time.Minute)
+		wantStoredHold(t, dyn, store)
+	})
+	t.Run("a user removes the ledger during the brake", func(t *testing.T) {
+		dyn, _, pass, store := start(t)
+		pass(time.Minute)
+		obj, err := dyn.Tracker().Get(MachineDeploymentGVR, ns, "pool-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reset := obj.(*unstructured.Unstructured).DeepCopy()
+		ann := reset.GetAnnotations()
+		delete(ann, HealLedgerAnnotation)
+		reset.SetAnnotations(ann)
+		if err := dyn.Tracker().Update(MachineDeploymentGVR, reset, ns); err != nil {
+			t.Fatal(err)
+		}
+		pass(2 * time.Minute)
+		if a := findAction(t, store, "pool-a-a"); a.Reason != state.HealStormBrake || a.Since != t0.Add(2*time.Minute).Format(time.RFC3339) {
+			t.Errorf("after the reset: action = %+v, want a new episode since t0+2m", a)
+		}
+	})
+}

@@ -875,18 +875,23 @@ func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*pool
 // of the pass for the ledger, now the time for the hold.
 //
 // A start that no write stored (heldStart) is this process's view of the
-// episode, and it wins over the record as read:
+// episode. It wins over a record as read that does not hold an ongoing
+// episode:
 //
 //   - braked, no record: an episode starts (at, or the held start).
 //   - braked, an ended record: inside the hold, the episode goes on with its
 //     start, and the end goes. After the hold, a new episode starts at at,
 //     or the episode goes on when its start is held (a brake inside the
 //     hold that no write stored).
-//   - not braked, a held start: the episode ends, and the record of the end
-//     carries the held start. This is so for each record as read: none, the
-//     ended record of this episode (the episode went on after the stored
-//     end), or the record of an older episode.
+//   - braked, an ongoing record: nothing changes. The stored start wins,
+//     and a held start goes (another replica stored its start first).
 //   - not braked, an ongoing record: the episode ends, and the hold starts.
+//   - not braked, a held start: the episode ends, and the record of the end
+//     carries the held start. This is so for each other record as read:
+//     none, the ended record of this episode (the episode went on after the
+//     stored end), or the record of an older episode. When the hold of that
+//     end is over before a write stored it, the held start goes, so that a
+//     later outage starts a new episode.
 //   - not braked, an ended record: when the hold is over, the record goes.
 //
 // A pass with the brake engaged forgets the end that this process saw
@@ -907,17 +912,25 @@ func (e *Executor) updateBrake(pool string, next *healLedger, braked bool, at, n
 		}
 		return true
 	case braked:
+		e.releaseSince(heldBrake, pool)
 		return false
+	case b != nil && b.Ended.IsZero():
+		b.Ended = e.brakeEndedAt(pool, b.At, at)
+		e.log.Info("heal: storm brake ended; the pool holds for unhealthyAfter", "pool", pool, "hold", hold.String())
+		return true
 	case isHeld:
 		next.Brake = &ledgerBrake{At: held, Ended: e.brakeEndedAt(pool, held, at)}
+		if e.brakeHold(pool, next, now, hold) == 0 {
+			// No write stored the episode during its hold. The record as
+			// read goes too, if there is one.
+			next.Brake = nil
+			e.log.Info("heal: the hold after a storm brake is over", "pool", pool)
+			return b != nil
+		}
 		e.log.Info("heal: storm brake ended; the pool holds for unhealthyAfter", "pool", pool, "hold", hold.String())
 		return true
 	case b == nil:
 		return false
-	case b.Ended.IsZero():
-		b.Ended = e.brakeEndedAt(pool, b.At, at)
-		e.log.Info("heal: storm brake ended; the pool holds for unhealthyAfter", "pool", pool, "hold", hold.String())
-		return true
 	}
 	if e.brakeHold(pool, next, now, hold) > 0 {
 		return false
