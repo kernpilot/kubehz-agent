@@ -1,5 +1,29 @@
 # Deploying kubehz-agent (live view + desired state)
 
+**Install the agent with `lo kubehz deploy`.** Set `spec.kubehz.agent: operator`
+(with `access: registered` or `managed`) in the `cluster.lok8s.yaml` of the
+cluster, then run `lo kubehz deploy`. lok8s ships these manifests, fills in
+what they leave open, and creates the identity of the cluster first. With
+`access: managed`, it also applies the acting overlay (`deploy/managed/`).
+
+A raw `kubectl apply` of these manifests lacks three things, and without them
+the agent cannot report:
+
+- **The kubehz API URL.** The ConfigMap `kubehz-live-agent-config` holds
+  `KUBEHZ_API_URL_PLACEHOLDER`. `lo kubehz deploy` puts `spec.kubehz.apiUrl`
+  there.
+- **The cluster id.** The same ConfigMap holds `CLUSTER_ID_PLACEHOLDER`.
+  `lo kubehz deploy` puts the domain of the cluster there.
+- **The Secret `kubehz-agent`** in `kubehz-system`: the identity of the
+  cluster. Only the lok8s heartbeat bootstrap creates it (see the shared
+  objects below).
+
+**On a lok8s cluster, update the agent only with `lo kubehz deploy`**, after a
+lok8s release that carries the newer manifests. An apply of a newer
+`install.yaml` there puts the two placeholders back.
+
+The raw manifests, for reference (each one needs the three things above):
+
 ```bash
 # One exact release, pinned: that release's own manifests (vX.Y.Z = the tag).
 # Registered tier: observe + report only (no ACTING RBAC; the single write is
