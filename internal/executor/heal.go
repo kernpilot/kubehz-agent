@@ -321,6 +321,22 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 
 	byNodeName := make(map[string]*unstructured.Unstructured, len(machineList))
 	machineNodes := make(map[string]bool, len(machineList)) // every nodeRef, deleting machines included
+	// The nodes of the Machines that a ledger heal deleted. machine-controller
+	// deletes the Node before it releases the Machine, but a Node object that
+	// stays for a while after the heal is not a static worker: the agent
+	// replaced it. The ledger keeps a heal for healBackoffWindow, so the rule
+	// holds across a restart.
+	healedNodes := make(map[string]bool)
+	for _, st := range pools {
+		if st.ledger == nil {
+			continue
+		}
+		for _, h := range st.ledger.Heals {
+			if h.Node != "" {
+				healedNodes[h.Node] = true
+			}
+		}
+	}
 	for i := range machineList {
 		m := &machineList[i]
 		n := machines.NodeRefName(m)
@@ -385,10 +401,11 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 		}
 		m := byNodeName[node.Name]
 		if m == nil {
-			// A node of a machine that is being deleted is in flight already.
-			// A node that no Machine backs at all is a static worker: the
-			// agent cannot replace it, and it says so.
-			if !machineNodes[node.Name] {
+			// A node of a machine that is being deleted is in flight already,
+			// and the node of a healed machine is replaced (healedNodes). A
+			// node that no Machine backs at all is a static worker: the agent
+			// cannot replace it, and it says so.
+			if !machineNodes[node.Name] && !healedNodes[node.Name] {
 				statics = append(statics, staticWorker{node: node.Name, status: status, since: since})
 			}
 			continue
@@ -452,7 +469,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 			continue
 		}
 		st.inFlight++
-		in.clusterHeals = append(in.clusterHeals, ledgerHeal{Machine: c.machineName, At: at})
+		in.clusterHeals = append(in.clusterHeals, ledgerHeal{Machine: c.machineName, Node: c.node, At: at})
 	}
 }
 
@@ -893,7 +910,7 @@ func (e *Executor) remediate(ctx context.Context, revision int, c healCandidate,
 	at := now.UTC().Truncate(time.Second)
 
 	next := st.ledger.clone()
-	next.Heals = append(next.Heals, ledgerHeal{Machine: c.machineName, At: at})
+	next.Heals = append(next.Heals, ledgerHeal{Machine: c.machineName, Node: c.node, At: at})
 	if err := e.writeHealLedger(ctx, c.md, next, now); err != nil {
 		detail := fmt.Sprintf("refusing to heal: cannot record the heal in the annotation %s of MachineDeployment %s: %s",
 			HealLedgerAnnotation, c.pool, errDetail(err))

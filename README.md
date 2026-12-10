@@ -418,7 +418,9 @@ How they work, truthfully:
    - The agent refuses autoscaler-owned pools and unowned machines. An
      unhealthy worker node that no Machine backs (a static worker) is
      reported (reason `static-worker`, target = the node): the agent cannot
-     replace it, so the node needs a repair by hand.
+     replace it, so the node needs a repair by hand. The node of a
+     Machine that the agent replaced in the last 6 hours is not reported:
+     its Node object can stay for a while after the heal.
    - Healing re-evaluates every poll tick. Detection windows are floored at
      60 s agent-side.
 

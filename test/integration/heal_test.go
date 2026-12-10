@@ -54,7 +54,8 @@ const (
 //     patch that leaves the spec alone.
 //  3. A replacement (created by the test, as the MachineSet would) never
 //     joins: it is NOT deleted, and the pool freezes. The stopped node now
-//     has no Machine, and it is reported as a static worker.
+//     has no Machine (no machine-controller deletes it), but its ledger heal
+//     names it, so it is not reported as a static worker.
 //  4. A new agent process (a restart) reads the freeze from the annotation
 //     and still deletes nothing.
 //  5. The node runs again and the replacement joins it: the pool is no
@@ -156,8 +157,8 @@ func TestHealingLoopAgainstRealNodes(t *testing.T) {
 	}
 	md := get(ctx, t, mds, healPool)
 	l := ledgerOf(t, md)
-	if len(l.Heals) != 1 || l.Heals[0].Machine != "pool-heal-b" {
-		t.Fatalf("the ledger on the real MachineDeployment = %+v, want the one heal", l)
+	if len(l.Heals) != 1 || l.Heals[0].Machine != "pool-heal-b" || l.Heals[0].Node != stop.name {
+		t.Fatalf("the ledger on the real MachineDeployment = %+v, want the one heal of node %s", l, stop.name)
 	}
 	if replicas(ctx, t, mds, healPool) != 2 || machines.MDKubeletVersion(md) != healKubelet {
 		t.Errorf("the ledger patch changed the spec: %+v", md.Object["spec"])
@@ -175,8 +176,10 @@ func TestHealingLoopAgainstRealNodes(t *testing.T) {
 	if frozen.Status != state.ActionFailed || frozen.Reason != state.HealFrozen || frozen.Since == "" {
 		t.Errorf("replacement action = %+v, want failed/frozen", frozen)
 	}
-	if s := action(t, store, state.ActionHeal, stop.name); s.Reason != state.HealStaticWorker {
-		t.Errorf("stopped node without a Machine = %+v, want the static-worker report", s)
+	for _, a := range store.Snapshot() {
+		if a.Target == stop.name {
+			t.Errorf("the node of the healed Machine is reported: %+v", a)
+		}
 	}
 
 	// 4. A restart reads the freeze from the annotation.
@@ -280,6 +283,7 @@ func healMachine(name, node string) *unstructured.Unstructured {
 type healLedger struct {
 	Heals []struct {
 		Machine string    `json:"machine"`
+		Node    string    `json:"node"`
 		At      time.Time `json:"at"`
 	} `json:"heals"`
 	Frozen *struct {

@@ -540,6 +540,9 @@ func TestHeal_HaltsOnDeleteFailure(t *testing.T) {
 // A node that recovers on its own retires its stale pending/refused report;
 // done outcomes stay visible for the revision. The pool has four serving
 // machines, so the two unhealthy ones stay inside the fraction cap (2 of 6).
+// No machine-controller deletes the node w-1 of the healed machine here, so
+// it stays without a Machine. Its ledger heal names it, so it is not
+// reported as a static worker.
 func TestHeal_PrunesRecoveredReportsKeepsDone(t *testing.T) {
 	dyn := fakeDyn(selectorMD("pool-a"),
 		workerMachine("pool-a-1", "pool-a", "w-1", t0.Add(-time.Hour)),
@@ -559,6 +562,9 @@ func TestHeal_PrunesRecoveredReportsKeepsDone(t *testing.T) {
 	exec.Reconcile(context.Background(), healingDoc(4, 2))
 	if a := findAction(t, store, "pool-a-2"); a.Status != state.ActionPending {
 		t.Fatalf("precondition: want pending for pool-a-2, got %+v", a)
+	}
+	if l := ledgerOf(t, dyn, "pool-a"); len(l.Heals) != 1 || l.Heals[0].Machine != "pool-a-1" || l.Heals[0].Node != "w-1" {
+		t.Fatalf("ledger = %+v, want the heal of pool-a-1 with its node w-1", l)
 	}
 
 	// w-2 recovers on its own → its pending report is pruned; the done

@@ -6,8 +6,9 @@
 //
 // What the ledger holds:
 //
-//   - heals: the recent remediations of the pool (machine name and time),
-//     the input of the backoff, the hourly budget and the freeze rule. The
+//   - heals: the recent remediations of the pool (machine name, node name
+//     and time), the input of the backoff, the hourly budget and the freeze
+//     rule. A node that a heal names is not a static worker (see heal.go). The
 //     agent writes the entry BEFORE it deletes the Machine. If the write
 //     fails, nothing is deleted. If the delete then fails, the agent removes
 //     the entry again (when that write fails too, the entry stays, which is
@@ -81,9 +82,11 @@ type healLedger struct {
 	Brake  *ledgerBrake  `json:"brake,omitempty"`
 }
 
-// ledgerHeal is one remediation.
+// ledgerHeal is one remediation. Node is the node of the deleted Machine
+// ("" for a Machine that never joined, and in a ledger of an older agent).
 type ledgerHeal struct {
 	Machine string    `json:"machine"`
+	Node    string    `json:"node,omitempty"`
 	At      time.Time `json:"at"`
 }
 

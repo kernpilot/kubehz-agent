@@ -394,19 +394,25 @@ func TestHeal_WaitsWhileThePoolRolls(t *testing.T) {
 
 // STATIC WORKER: an unhealthy worker node that no Machine backs cannot be
 // replaced by the agent. It is reported (target = the node), not skipped in
-// silence. A control-plane node and the node of a machine that is being
-// deleted are not reported. A node that recovers loses its report.
+// silence. A control-plane node, the node of a machine that is being
+// deleted and the node of a machine that a ledger heal deleted (its Node
+// object can stay for a while) are not reported. A node that recovers loses
+// its report.
 func TestHeal_ReportsStaticWorkers(t *testing.T) {
 	going := workerMachine("pool-a-going", "pool-a", "w-going", t0.Add(-time.Hour))
 	delTS := metav1.NewTime(t0)
 	going.SetDeletionTimestamp(&delTS)
 	going.SetFinalizers([]string{"machine.cluster.k8s.io"})
-	dyn := fakeDyn(selectorMD("pool-a"), going)
+	healed := withLedger(selectorMD("pool-a"), healLedger{Heals: []ledgerHeal{
+		{Machine: "pool-a-healed", Node: "w-healed", At: t0.Add(-10 * time.Minute)},
+	}})
+	dyn := fakeDyn(healed, going)
 	since := t0.Add(-time.Hour)
 	nodes := []*corev1.Node{
 		notReadyNode("static-1", corev1.ConditionUnknown, since, false),
 		notReadyNode("cp-1", corev1.ConditionFalse, since, true),
 		notReadyNode("w-going", corev1.ConditionFalse, since, false),
+		notReadyNode("w-healed", corev1.ConditionUnknown, since, false),
 		readyNode("static-2"),
 	}
 	exec, store := newHealExecutor(dyn, nil)
