@@ -12,19 +12,34 @@
 //     MachineDeployment looks CP (same isControlPlane heuristic the scale
 //     executor uses) is refused loudly. On KubeOne, CP nodes are static (no
 //     Machine at all) — these are belt and braces for other topologies.
-//   - STORM BRAKE: when the total unhealthy worker count exceeds
-//     maxUnhealthy, NOTHING is deleted — a mass outage is a network/hcloud/
-//     control-plane problem, not per-node hardware failure, and deleting
-//     machines into it makes it worse. Every candidate is reported failed
-//     with the refusal so the outage is visible on the dashboard.
-//   - CONCURRENCY BUDGET: at most maxUnhealthy remediations in flight
-//     cluster-wide; ANY already-deleting machine (ours, a scale-down, a P6
-//     roll replacement) counts against the budget — conservative on purpose.
-//   - PER-POOL COOLDOWN: cooldownSeconds between remediations in the same
-//     pool, FLOORED at minHealCooldown agent-side (a document cannot lower
-//     it), with the executor's construction time as a baseline — an agent
-//     RESTART starts a fresh cooldown, so a crash-looping agent can never
-//     become a machine-delete loop.
+//   - STORM BRAKE, per pool: when more nodes of a pool are unhealthy than
+//     maxUnhealthy, NOTHING in that pool is deleted. A mass outage is a
+//     network, hcloud or control-plane problem, not per-node hardware
+//     failure, and deleting machines into it makes it worse. Every candidate
+//     of the pool is reported failed with the refusal, and the start of the
+//     episode is kept in the heal ledger, so the api records one event (and
+//     sends one notification) per episode.
+//   - CONCURRENCY BUDGET, per pool: at most maxUnhealthy disruptions in
+//     flight in a pool; ANY machine of the pool that is already deleting
+//     (ours, a scale-down, a P6 roll replacement) counts against the budget.
+//   - PER-POOL COOLDOWN AND BACKOFF: cooldownSeconds between remediations in
+//     the same pool, FLOORED at minHealCooldown agent-side (a document cannot
+//     lower it), with the executor's construction time as a baseline. An
+//     agent RESTART starts a fresh cooldown, so a crash-looping agent can
+//     never become a machine-delete loop. Each further heal of the pool
+//     inside healBackoffWindow doubles the wait, up to maxHealBackoff.
+//   - HOURLY BUDGETS, agent constants: at most healBudgetPerPool heals of one
+//     pool and healBudgetPerCluster heals of the whole cluster per hour.
+//     Then healing in the pool (or the cluster) pauses until the hour is
+//     over, and the pause is reported as an event of its own.
+//   - FREEZE: a replacement that does not join within the startup timeout is
+//     NOT deleted. Its pool freezes: nothing in it is deleted until every
+//     machine of the pool serves again, or until a user removes the heal
+//     ledger. A replacement that never joins is a broken image, a quota or a
+//     configuration fault, and deleting it again only buys another server.
+//   - ROLL IN FLIGHT: a pool whose machines do not all run the kubelet
+//     version of the pool template rolls (a P6 upgrade, or a user's roll).
+//     Healing waits until the roll is done and never fights it.
 //   - LOCAL SANITY BOUNDS, owed to no server number: healing acts on a pool
 //     only while at most a THIRD of it (floored at one machine) is out of
 //     service, and every machine slot without a Ready node counts, the
@@ -38,6 +53,13 @@
 //     owns their machine lifecycle; fighting it is worse than a NotReady node.
 //   - UNOWNED machines are refused: deleting a Machine no MachineSet/
 //     MachineDeployment recreates would permanently remove capacity.
+//   - STATIC WORKERS (an unhealthy worker node that no Machine backs) cannot
+//     be replaced by the agent. Each one is reported, so that the user knows
+//     the node needs a repair by hand.
+//
+// The pool state that must survive a restart (the recent heals, a freeze, a
+// storm-brake episode) is the heal ledger, one annotation on the pool's
+// MachineDeployment (heal_ledger.go).
 //
 // Detection (both windows floored at 60s agent-side — clamping a guardrail
 // TIGHTER is safe; the server's PATCH validation enforces ≥60 anyway):
@@ -59,8 +81,10 @@
 // heartbeat. The action TARGET is the MACHINE name (contract decision: stable
 // pre-join — the startup-timeout case has no node name at all; dashboards
 // treat the target as an opaque identifier); the node name, when known, is in
-// the detail. Stale pending/refused reports are pruned once a node recovers
-// on its own; done reports stay visible for the revision.
+// the detail. A static worker has no Machine, so its report names the node.
+// Each report carries a Reason (state.Heal*), the Pool and, for an event, the
+// Since of the event. Stale pending/refused reports are pruned once a node
+// recovers on its own; done reports stay visible for the revision.
 package executor
 
 import (
@@ -139,17 +163,15 @@ const (
 // poolCensus is the LOCAL evidence one pass has about a pool: its intended
 // size, how many of its machines serve (back a Ready node), how many of them
 // joined a node, when each unhealthy node last changed its Ready condition,
-// which not-Ready nodes report no such time, and how many candidates it
-// produced.
+// and which not-Ready nodes report no such time.
 type poolCensus struct {
-	md         *unstructured.Unstructured
-	machines   int // not deleting
-	all        int // including deleting
-	serving    int // not deleting, backing a Ready node
-	nodes      int
-	unhealthy  []time.Time
-	unknown    []string // not Ready, no Ready transition time
-	candidates int
+	md        *unstructured.Unstructured
+	machines  int // not deleting
+	all       int // including deleting
+	serving   int // not deleting, backing a Ready node
+	nodes     int
+	unhealthy []time.Time
+	unknown   []string // not Ready, no Ready transition time
 }
 
 // size is the pool's intended size: the MachineDeployment's spec.replicas,
@@ -163,6 +185,15 @@ func (c *poolCensus) size() int {
 		}
 	}
 	return c.all
+}
+
+// workerCensus is the census of every pool plus the worker-set totals the
+// cluster-wide outage rule reads.
+type workerCensus struct {
+	pools     map[string]*poolCensus
+	nodes     int
+	unknown   int
+	unhealthy []time.Time
 }
 
 // localBounds is what the cluster's own state says one pass may do:
@@ -194,6 +225,48 @@ type healCandidate struct {
 	md          *unstructured.Unstructured // nil = unresolved (refused)
 	node        string                     // node name ("" = never joined)
 	cause       string                     // human cause for the action detail
+	created     time.Time                  // the Machine's creationTimestamp
+}
+
+// poolHealState is what one pass knows about one pool (one
+// MachineDeployment) beyond the census: its heal ledger, how many of its
+// machines are candidates or deleting, and whether it rolls.
+type poolHealState struct {
+	md         *unstructured.Unstructured
+	ledger     *healLedger // nil when ledgerErr is set
+	ledgerErr  error
+	healable   bool // not control-plane, not autoscaler: the agent may write its ledger
+	candidates int
+	inFlight   int
+	rolling    string // "" = no roll; otherwise the wait detail
+}
+
+// healPassInput is the pass-wide input of decideHeal.
+type healPassInput struct {
+	pol      desired.Healing
+	now      time.Time
+	cooldown time.Duration
+	bounds   localBounds
+	// clusterHeals: the heals of every healable pool inside
+	// healBudgetWindow, oldest first. A remediation of this pass appends to it.
+	clusterHeals []ledgerHeal
+}
+
+// healDecision is the outcome of decideHeal for one candidate: act, or a
+// report.
+type healDecision struct {
+	act    bool
+	status string
+	reason string
+	detail string
+	since  time.Time
+}
+
+// staticWorker is an unhealthy worker node that no Machine backs.
+type staticWorker struct {
+	node   string
+	status corev1.ConditionStatus
+	since  time.Time
 }
 
 // healPass runs one remediation evaluation. It never returns an error — a
@@ -235,24 +308,34 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 	// before detection so it fires even when there is no new candidate.
 	e.unwedgePass(ctx, doc.Revision, machineList, nodes, now)
 
-	// In-flight disruptions: ANY machine already being deleted counts —
-	// whether we deleted it, a scale-down did, or a P6 roll is replacing it.
-	// Conservative: healing never stacks disruption on top of disruption.
-	inFlight := 0
+	// active collects every target reported THIS pass; stale heal reports
+	// (recovered nodes) are pruned afterwards — done outcomes are kept.
+	active := make(map[string]bool)
+	defer func() { e.store.Prune(state.ActionHeal, active) }()
+
+	// Per pool: the heal ledger, the in-flight disruptions and the roll
+	// state. ANY machine of a pool that is already being deleted counts as
+	// in flight, whether we deleted it, a scale-down did, or a P6 roll is
+	// replacing it: healing never stacks disruption on top of disruption.
+	pools := e.poolHealStates(mds, machineList, resolver)
+
 	byNodeName := make(map[string]*unstructured.Unstructured, len(machineList))
+	machineNodes := make(map[string]bool, len(machineList)) // every nodeRef, deleting machines included
 	for i := range machineList {
 		m := &machineList[i]
-		if machines.Deleting(m) {
-			inFlight++
+		n := machines.NodeRefName(m)
+		if n == "" {
 			continue
 		}
-		if n := machines.NodeRefName(m); n != "" {
+		machineNodes[n] = true
+		if !machines.Deleting(m) {
 			byNodeName[n] = m
 		}
 	}
 
 	// ── Detection ────────────────────────────────────────────────────────────
 	var cands []healCandidate
+	var statics []staticWorker
 	seen := make(map[string]bool)
 	add := func(m *unstructured.Unstructured, node, cause string) {
 		name := m.GetName()
@@ -261,7 +344,10 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 		}
 		seen[name] = true
 		pool, md := resolver.PoolFor(m)
-		cands = append(cands, healCandidate{machineName: name, pool: pool, md: md, node: node, cause: cause})
+		cands = append(cands, healCandidate{
+			machineName: name, pool: pool, md: md, node: node, cause: cause,
+			created: m.GetCreationTimestamp().Time,
+		})
 	}
 
 	// (a) Machines whose node never joined within the startup timeout.
@@ -299,80 +385,375 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 		}
 		m := byNodeName[node.Name]
 		if m == nil {
-			continue // no backing machine (static worker / CP): not healable
+			// A node of a machine that is being deleted is in flight already.
+			// A node that no Machine backs at all is a static worker: the
+			// agent cannot replace it, and it says so.
+			if !machineNodes[node.Name] {
+				statics = append(statics, staticWorker{node: node.Name, status: status, since: since})
+			}
+			continue
 		}
 		add(m, node.Name, fmt.Sprintf("node %s %s for %s (unhealthyAfter %s)",
 			node.Name, readyStateText(status), now.Sub(since).Truncate(time.Second), unhealthyAfter))
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].machineName < cands[j].machineName })
+	sort.Slice(statics, func(i, j int) bool { return statics[i].node < statics[j].node })
 
-	// active collects every target reported THIS pass; stale heal reports
-	// (recovered nodes) are pruned afterwards — done outcomes are kept.
-	active := make(map[string]bool, len(cands))
-	defer func() { e.store.Prune(state.ActionHeal, active) }()
+	for _, s := range statics {
+		active[s.node] = true
+		e.reportHealAction(doc.Revision, s.node, "", state.ActionFailed, state.HealStaticWorker,
+			fmt.Sprintf("not healed: node %s is %s since %s and has no Machine (a static worker). The agent replaces only workers that a MachineDeployment owns: repair or replace this node by hand",
+				s.node, readyStateText(s.status), sinceText(s.since)),
+			s.since)
+	}
+
+	for _, c := range cands {
+		if st := pools[c.pool]; st != nil {
+			st.candidates++
+		}
+	}
+
+	census := censusFor(machineList, nodes, byNodeName, resolver)
+
+	// The ledger state changes of this pass (freeze, unfreeze, brake start
+	// and end) are written before any decision, so the decisions read them.
+	e.updateHealLedgers(ctx, pools, cands, census, pol, startupTimeout, now)
 
 	if len(cands) == 0 {
 		return
 	}
 
-	// ── STORM BRAKE: more unhealthy than maxUnhealthy → refuse EVERYTHING.
-	if len(cands) > pol.MaxUnhealthy {
-		detail := fmt.Sprintf("unhealthy count %d exceeds maxUnhealthy %d — refusing (possible outage)",
-			len(cands), pol.MaxUnhealthy)
-		for _, c := range cands {
-			active[c.machineName] = true
-			e.reportHeal(doc.Revision, c.machineName, state.ActionFailed, detail)
-		}
-		e.log.Warn("heal: storm brake engaged", "unhealthy", len(cands), "maxUnhealthy", pol.MaxUnhealthy)
-		return
+	// ── LOCAL SANITY BOUNDS (independent of the server's numbers).
+	in := &healPassInput{
+		pol:          pol,
+		now:          now,
+		cooldown:     cooldown,
+		bounds:       e.localBoundsFor(cands, census),
+		clusterHeals: clusterHealsWithin(pools, now),
 	}
 
-	// ── LOCAL SANITY BOUNDS (independent of the server's numbers).
-	bounds := e.localBoundsFor(cands, machineList, nodes, byNodeName, resolver)
-
-	budget := pol.MaxUnhealthy - inFlight
 	halted := false
 	for _, c := range cands {
 		active[c.machineName] = true
-		switch {
-		case halted:
-			e.reportHeal(doc.Revision, c.machineName, state.ActionPending,
-				"queued: an earlier remediation failed; retrying next poll")
-		case c.md == nil:
-			e.reportHeal(doc.Revision, c.machineName, state.ActionFailed,
-				"refusing to heal: no owning MachineDeployment resolved — deleting an unowned machine would remove capacity permanently")
-		case isControlPlane(c.md):
-			e.reportHeal(doc.Revision, c.machineName, state.ActionFailed,
-				"refusing to heal: owning MachineDeployment looks like a control-plane pool (label/name heuristic)")
-		case hasAutoscalerKey(c.md):
-			key, _ := hasAutoscalerAnnotations(c.md)
-			e.reportHeal(doc.Revision, c.machineName, state.ActionFailed,
-				"refusing to heal: pool "+c.pool+" is managed by cluster-autoscaler ("+key+" present)")
-		case bounds.refuseEverything != "":
-			e.reportHeal(doc.Revision, c.machineName, state.ActionFailed, bounds.refuseEverything)
-		case bounds.refusePool[c.pool] != "":
-			e.reportHeal(doc.Revision, c.machineName, state.ActionFailed, bounds.refusePool[c.pool])
-		case budget <= 0:
-			e.reportHeal(doc.Revision, c.machineName, state.ActionPending,
-				fmt.Sprintf("waiting: %d disruption(s) already in flight (maxUnhealthy %d)", inFlight, pol.MaxUnhealthy))
-		case now.Sub(e.lastHealTime(c.pool)) < cooldown:
-			wait := (cooldown - now.Sub(e.lastHealTime(c.pool))).Truncate(time.Second)
-			e.reportHeal(doc.Revision, c.machineName, state.ActionPending,
-				fmt.Sprintf("cooldown: next remediation in pool %s allowed in %s", c.pool, wait))
-		case bounds.outOfService[c.pool] > bounds.capFor(c.pool):
-			e.reportHeal(doc.Revision, c.machineName, state.ActionPending,
-				fmt.Sprintf("waiting: pool %s has %d of its %d machines out of service (not Ready, not joined, deleting or not created yet); healing acts on a pool only while at most %d/%d of it (%d) is out of service",
-					c.pool, bounds.outOfService[c.pool], bounds.size[c.pool],
-					healFractionNumerator, healFractionDenominator, bounds.capFor(c.pool)))
-		default:
-			if !e.remediate(ctx, doc.Revision, c, now) {
-				halted = true // §3 halt-on-failure: queue the rest, retry next poll
-			} else {
-				inFlight++
-				budget--
+		if halted {
+			e.reportHealAction(doc.Revision, c.machineName, c.pool, state.ActionPending, state.HealQueued,
+				"queued: an earlier remediation failed; retrying next poll", time.Time{})
+			continue
+		}
+		st := pools[c.pool]
+		d := e.decideHeal(c, st, in)
+		if !d.act {
+			e.reportHealAction(doc.Revision, c.machineName, c.pool, d.status, d.reason, d.detail, d.since)
+			continue
+		}
+		at, ok := e.remediate(ctx, doc.Revision, c, st, now)
+		if !ok {
+			halted = true // §3 halt-on-failure: queue the rest, retry next poll
+			continue
+		}
+		st.inFlight++
+		in.clusterHeals = append(in.clusterHeals, ledgerHeal{Machine: c.machineName, At: at})
+	}
+}
+
+// poolHealStates reads every pool's heal ledger and counts its deleting
+// machines. A pool rolls when one of its machines (deleting ones included)
+// declares a kubelet version other than the pool template's. The detail
+// names the lexicographically first such machine, so it stays the same from
+// pass to pass.
+func (e *Executor) poolHealStates(mds []unstructured.Unstructured, machineList []unstructured.Unstructured, resolver *machines.PoolResolver) map[string]*poolHealState {
+	pools := make(map[string]*poolHealState, len(mds))
+	for i := range mds {
+		name := mds[i].GetName()
+		md := resolver.MD(name)
+		if md == nil {
+			continue
+		}
+		st := &poolHealState{md: md, healable: !isControlPlane(md) && !hasAutoscalerKey(md)}
+		st.ledger, st.ledgerErr = readHealLedger(md)
+		pools[name] = st
+	}
+	rollMachine := make(map[string]string)
+	for i := range machineList {
+		m := &machineList[i]
+		pool, md := resolver.PoolFor(m)
+		st := pools[pool]
+		if md == nil || st == nil {
+			continue
+		}
+		if machines.Deleting(m) {
+			st.inFlight++
+		}
+		mv, dv := machines.MachineKubeletVersion(m), machines.MDKubeletVersion(md)
+		if mv == "" || dv == "" || sameVersion(mv, dv) {
+			continue
+		}
+		if prev, ok := rollMachine[pool]; ok && prev <= m.GetName() {
+			continue
+		}
+		rollMachine[pool] = m.GetName()
+		st.rolling = fmt.Sprintf("waiting: pool %s rolls to kubelet %s (machine %s declares %s); healing waits until the roll is done",
+			pool, dv, m.GetName(), mv)
+	}
+	return pools
+}
+
+// updateHealLedgers writes the ledger state changes of one pass, only for
+// pools the agent may heal:
+//
+//   - FREEZE: a candidate that never joined and that is the replacement of a
+//     ledger heal (created after it, see replacementOf) freezes its pool.
+//   - UNFREEZE: a frozen pool without candidates whose every machine slot
+//     serves (a Ready node behind each one) is no longer frozen.
+//   - BRAKE: a storm-brake episode starts when the pool has more candidates
+//     than maxUnhealthy, and ends when it has not.
+//
+// A failed write is logged, and the pass goes on with the new state (a
+// freeze still holds for this pass). The next pass reads the annotation
+// again and tries the same change again.
+func (e *Executor) updateHealLedgers(ctx context.Context, pools map[string]*poolHealState, cands []healCandidate,
+	census workerCensus, pol desired.Healing, startupTimeout time.Duration, now time.Time) {
+	at := now.UTC().Truncate(time.Second)
+
+	for _, c := range cands {
+		st := pools[c.pool]
+		if st == nil || !st.healable || st.ledger == nil || st.ledger.Frozen != nil || c.node != "" {
+			continue
+		}
+		h, ok := st.ledger.replacementOf(c.created)
+		if !ok {
+			continue
+		}
+		next := st.ledger.clone()
+		next.Frozen = &ledgerFreeze{
+			At:      at,
+			Machine: c.machineName,
+			Reason: fmt.Sprintf("replacement %s did not join within %s (it was created after the heal of %s)",
+				c.machineName, startupTimeout, h.Machine),
+		}
+		if err := e.writeHealLedger(ctx, st.md, next, now); err != nil {
+			e.log.Warn("heal: cannot record the freeze of a pool; it stays frozen for this pass",
+				"pool", c.pool, "machine", c.machineName, "error", err.Error())
+		}
+		st.ledger = next
+		e.log.Warn("heal: a replacement did not join; pool frozen",
+			"pool", c.pool, "machine", c.machineName, "healed", h.Machine)
+	}
+
+	names := make([]string, 0, len(pools))
+	for name := range pools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, pool := range names {
+		st := pools[pool]
+		if !st.healable || st.ledger == nil {
+			continue
+		}
+		next := st.ledger.clone()
+		changed := false
+		if next.Frozen != nil && st.candidates == 0 {
+			c := census.pools[pool]
+			if c == nil {
+				c = &poolCensus{md: st.md}
+			}
+			if c.serving >= c.size() {
+				next.Frozen = nil
+				changed = true
+				e.log.Info("heal: every machine of a frozen pool serves; pool unfrozen", "pool", pool)
 			}
 		}
+		braked := pol.MaxUnhealthy > 0 && st.candidates > pol.MaxUnhealthy
+		switch {
+		case braked && next.Brake == nil:
+			next.Brake = &ledgerBrake{At: at}
+			changed = true
+			e.log.Warn("heal: storm brake engaged", "pool", pool,
+				"unhealthy", st.candidates, "maxUnhealthy", pol.MaxUnhealthy)
+		case !braked && next.Brake != nil:
+			next.Brake = nil
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		if err := e.writeHealLedger(ctx, st.md, next, now); err != nil {
+			e.log.Warn("heal: cannot write the heal ledger of a pool (fail-soft; retrying next poll)",
+				"pool", pool, "error", err.Error())
+		}
+		st.ledger = next
 	}
+}
+
+// clusterHealsWithin collects the heals of every healable pool with a
+// readable ledger inside healBudgetWindow, oldest first.
+func clusterHealsWithin(pools map[string]*poolHealState, now time.Time) []ledgerHeal {
+	var out []ledgerHeal
+	for _, st := range pools {
+		if !st.healable || st.ledger == nil {
+			continue
+		}
+		out = append(out, st.ledger.healsWithin(now, healBudgetWindow)...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	return out
+}
+
+// decideHeal returns what the pass does with one candidate. The first rule
+// that holds decides; act is set only when no rule holds.
+func (e *Executor) decideHeal(c healCandidate, st *poolHealState, in *healPassInput) healDecision {
+	refuse := func(reason, detail string, since time.Time) healDecision {
+		return healDecision{status: state.ActionFailed, reason: reason, detail: detail, since: since}
+	}
+	wait := func(reason, detail string, since time.Time) healDecision {
+		return healDecision{status: state.ActionPending, reason: reason, detail: detail, since: since}
+	}
+	none := time.Time{}
+
+	switch {
+	case c.md == nil || st == nil:
+		return refuse(state.HealRefused,
+			"refusing to heal: no owning MachineDeployment resolved — deleting an unowned machine would remove capacity permanently", none)
+	case isControlPlane(c.md):
+		return refuse(state.HealRefused,
+			"refusing to heal: owning MachineDeployment looks like a control-plane pool (label/name heuristic)", none)
+	case hasAutoscalerKey(c.md):
+		key, _ := hasAutoscalerAnnotations(c.md)
+		return refuse(state.HealRefused,
+			"refusing to heal: pool "+c.pool+" is managed by cluster-autoscaler ("+key+" present)", none)
+	case st.ledgerErr != nil:
+		return refuse(state.HealLedger,
+			fmt.Sprintf("refusing to heal: the heal ledger of pool %s cannot be read (%s). Remove the annotation %s from the MachineDeployment to reset the healing state of the pool",
+				c.pool, errDetail(st.ledgerErr), HealLedgerAnnotation), none)
+	case st.ledger.Frozen != nil:
+		f := st.ledger.Frozen
+		return refuse(state.HealFrozen,
+			fmt.Sprintf("healing paused in pool %s: %s. Nothing in the pool is deleted until every machine of it serves, or until a user removes the annotation %s",
+				c.pool, f.Reason, HealLedgerAnnotation), f.At)
+	case in.pol.MaxUnhealthy == 0:
+		return refuse(state.HealPolicy, "not healed: the healing policy sets maxUnhealthy 0 (never remediate)", none)
+	case st.candidates > in.pol.MaxUnhealthy:
+		since := in.now.UTC().Truncate(time.Second)
+		if st.ledger.Brake != nil {
+			since = st.ledger.Brake.At
+		}
+		return refuse(state.HealStormBrake,
+			fmt.Sprintf("unhealthy count %d in pool %s exceeds maxUnhealthy %d: refusing (possible outage)",
+				st.candidates, c.pool, in.pol.MaxUnhealthy), since)
+	case in.bounds.refuseEverything != "":
+		return refuse(state.HealOutage, in.bounds.refuseEverything, none)
+	case in.bounds.refusePool[c.pool] != "":
+		return refuse(state.HealOutage, in.bounds.refusePool[c.pool], none)
+	case st.rolling != "":
+		return wait(state.HealRoll, st.rolling, none)
+	case st.inFlight >= in.pol.MaxUnhealthy:
+		return wait(state.HealInFlight,
+			fmt.Sprintf("waiting: %d disruption(s) already in flight in pool %s (maxUnhealthy %d)",
+				st.inFlight, c.pool, in.pol.MaxUnhealthy), none)
+	}
+
+	// The hourly budgets: the pool's, then the cluster's.
+	if within := st.ledger.healsWithin(in.now, healBudgetWindow); len(within) >= healBudgetPerPool {
+		next := within[len(within)-healBudgetPerPool].At.Add(healBudgetWindow).Sub(in.now).Truncate(time.Second)
+		return wait(state.HealBudget,
+			fmt.Sprintf("healing paused in pool %s: %d machines replaced in the last hour (budget %d per pool and hour); next remediation allowed in %s",
+				c.pool, len(within), healBudgetPerPool, next), within[len(within)-1].At)
+	}
+	if n := len(in.clusterHeals); n >= healBudgetPerCluster {
+		next := in.clusterHeals[n-healBudgetPerCluster].At.Add(healBudgetWindow).Sub(in.now).Truncate(time.Second)
+		return wait(state.HealClusterBudget,
+			fmt.Sprintf("healing paused: %d machines replaced in this cluster in the last hour (budget %d per cluster and hour); next remediation allowed in %s",
+				n, healBudgetPerCluster, next), in.clusterHeals[n-1].At)
+	}
+
+	// The cooldown (from this process's last heal or its start) and the
+	// backoff (from the ledger's last heal, doubled for each further heal).
+	memWait := in.cooldown - in.now.Sub(e.lastHealTime(c.pool))
+	recent := len(st.ledger.healsWithin(in.now, healBackoffWindow))
+	var ledgerWait time.Duration
+	if recent > 0 {
+		ledgerWait = healBackoff(in.cooldown, recent) - in.now.Sub(st.ledger.lastHeal())
+	}
+	if recent >= 2 && ledgerWait > 0 && ledgerWait >= memWait {
+		return wait(state.HealBackoff,
+			fmt.Sprintf("backoff: pool %s had %d remediations in the last %s; next remediation allowed in %s",
+				c.pool, recent, healBackoffWindow, ledgerWait.Truncate(time.Second)), none)
+	}
+	if w := max(memWait, ledgerWait); w > 0 {
+		return wait(state.HealCooldown,
+			fmt.Sprintf("cooldown: next remediation in pool %s allowed in %s", c.pool, w.Truncate(time.Second)), none)
+	}
+
+	if in.bounds.outOfService[c.pool] > in.bounds.capFor(c.pool) {
+		return wait(state.HealOutOfService,
+			fmt.Sprintf("waiting: pool %s has %d of its %d machines out of service (not Ready, not joined, deleting or not created yet); healing acts on a pool only while at most %d/%d of it (%d) is out of service",
+				c.pool, in.bounds.outOfService[c.pool], in.bounds.size[c.pool],
+				healFractionNumerator, healFractionDenominator, in.bounds.capFor(c.pool)), none)
+	}
+	return healDecision{act: true}
+}
+
+// censusFor counts every pool's machines and nodes (see poolCensus) and the
+// worker-set totals. Nodes that no Machine backs (static workers) and nodes
+// of unresolved machines are no evidence.
+func censusFor(
+	machineList []unstructured.Unstructured,
+	nodes []*corev1.Node,
+	byNodeName map[string]*unstructured.Unstructured,
+	resolver *machines.PoolResolver,
+) workerCensus {
+	wc := workerCensus{pools: make(map[string]*poolCensus)}
+	entry := func(pool string) *poolCensus {
+		c, ok := wc.pools[pool]
+		if !ok {
+			c = &poolCensus{}
+			wc.pools[pool] = c
+		}
+		return c
+	}
+
+	for i := range machineList {
+		m := &machineList[i]
+		pool, md := resolver.PoolFor(m)
+		if pool == "" {
+			continue
+		}
+		c := entry(pool)
+		c.md = md
+		c.all++
+		if !machines.Deleting(m) {
+			c.machines++
+		}
+	}
+
+	for _, node := range nodes {
+		if node == nil || isControlPlaneNode(node) {
+			continue
+		}
+		m := byNodeName[node.Name]
+		if m == nil {
+			continue // no backing machine (static worker): not healable, not evidence
+		}
+		pool, _ := resolver.PoolFor(m)
+		if pool == "" {
+			continue
+		}
+		c := entry(pool)
+		c.nodes++
+		wc.nodes++
+		status, since := nodeReadyCondition(node)
+		switch {
+		case status == corev1.ConditionTrue:
+			c.serving++
+		case since.IsZero():
+			c.unknown = append(c.unknown, node.Name)
+			wc.unknown++
+		default:
+			c.unhealthy = append(c.unhealthy, since)
+			wc.unhealthy = append(wc.unhealthy, since)
+		}
+	}
+	return wc
 }
 
 // localBoundsFor reads the cluster's OWN evidence and returns what this pass
@@ -402,81 +783,21 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 // node is out of service beyond the fraction). Rule 1 still runs: it names
 // the cause and reports a refusal instead of a wait, and the cluster-wide
 // form covers one-machine pools, which the fraction cannot.
-func (e *Executor) localBoundsFor(
-	cands []healCandidate,
-	machineList []unstructured.Unstructured,
-	nodes []*corev1.Node,
-	byNodeName map[string]*unstructured.Unstructured,
-	resolver *machines.PoolResolver,
-) localBounds {
-	census := make(map[string]*poolCensus)
-	entry := func(pool string) *poolCensus {
-		c, ok := census[pool]
-		if !ok {
-			c = &poolCensus{}
-			census[pool] = c
-		}
-		return c
-	}
-
-	for i := range machineList {
-		m := &machineList[i]
-		pool, md := resolver.PoolFor(m)
-		if pool == "" {
-			continue
-		}
-		c := entry(pool)
-		c.md = md
-		c.all++
-		if !machines.Deleting(m) {
-			c.machines++
-		}
-	}
-
-	clusterNodes := 0
-	clusterUnknown := 0
-	var clusterUnhealthy []time.Time
-	for _, node := range nodes {
-		if node == nil || isControlPlaneNode(node) {
-			continue
-		}
-		m := byNodeName[node.Name]
-		if m == nil {
-			continue // no backing machine (static worker): not healable, not evidence
-		}
-		pool, _ := resolver.PoolFor(m)
-		if pool == "" {
-			continue
-		}
-		c := entry(pool)
-		c.nodes++
-		clusterNodes++
-		status, since := nodeReadyCondition(node)
-		switch {
-		case status == corev1.ConditionTrue:
-			c.serving++
-		case since.IsZero():
-			c.unknown = append(c.unknown, node.Name)
-			clusterUnknown++
-		default:
-			c.unhealthy = append(c.unhealthy, since)
-			clusterUnhealthy = append(clusterUnhealthy, since)
-		}
-	}
-
+func (e *Executor) localBoundsFor(cands []healCandidate, wc workerCensus) localBounds {
+	candidates := make(map[string]int)
 	for _, c := range cands {
 		if c.pool != "" {
-			entry(c.pool).candidates++
+			candidates[c.pool]++
 		}
 	}
 
 	bounds := localBounds{
-		refusePool:   make(map[string]string, len(census)),
-		maxOut:       make(map[string]int, len(census)),
-		size:         make(map[string]int, len(census)),
-		outOfService: make(map[string]int, len(census)),
+		refusePool:   make(map[string]string, len(wc.pools)),
+		maxOut:       make(map[string]int, len(wc.pools)),
+		size:         make(map[string]int, len(wc.pools)),
+		outOfService: make(map[string]int, len(wc.pools)),
 	}
-	for pool, c := range census {
+	for pool, c := range wc.pools {
 		size := c.size()
 		bounds.size[pool] = size
 		bounds.maxOut[pool] = maxOutOfService(size)
@@ -484,29 +805,30 @@ func (e *Executor) localBoundsFor(
 	}
 
 	// An unknown failure time could be the same time as every other one.
-	if clusterNodes >= minSimultaneousNodes &&
-		len(clusterUnhealthy)+clusterUnknown == clusterNodes &&
-		(len(clusterUnhealthy) == 0 || withinWindow(clusterUnhealthy)) {
+	if wc.nodes >= minSimultaneousNodes &&
+		len(wc.unhealthy)+wc.unknown == wc.nodes &&
+		(len(wc.unhealthy) == 0 || withinWindow(wc.unhealthy)) {
 		bounds.refuseEverything = fmt.Sprintf(
 			"refusing to heal: all %d worker nodes went unhealthy within %s — an outage or a partition, not node hardware",
-			clusterNodes, simultaneousFailureWindow)
+			wc.nodes, simultaneousFailureWindow)
 		e.log.Warn("heal: every worker node failed at once; refusing all remediation",
-			"nodes", clusterNodes, "window", simultaneousFailureWindow.String())
+			"nodes", wc.nodes, "window", simultaneousFailureWindow.String())
 		return bounds
 	}
 
-	for _, pool := range sortedKeys(census) {
-		c := census[pool]
-		if c.candidates == 0 {
+	for _, pool := range sortedKeys(wc.pools) {
+		c := wc.pools[pool]
+		if candidates[pool] == 0 {
 			continue
 		}
 		if len(c.unknown) > 0 {
-			sort.Strings(c.unknown)
+			unknown := append([]string(nil), c.unknown...)
+			sort.Strings(unknown)
 			bounds.refusePool[pool] = fmt.Sprintf(
 				"refusing to heal: node %s of pool %s is not Ready and reports no Ready transition time — without it the agent cannot rule out a simultaneous failure",
-				c.unknown[0], pool)
+				unknown[0], pool)
 			e.log.Warn("heal: a not-Ready node reports no Ready transition time; refusing its pool's remediation",
-				"pool", pool, "node", c.unknown[0])
+				"pool", pool, "node", unknown[0])
 			continue
 		}
 		if c.nodes >= minSimultaneousNodes && len(c.unhealthy) == c.nodes && withinWindow(c.unhealthy) {
@@ -561,36 +883,73 @@ func sortedKeys(m map[string]*poolCensus) []string {
 }
 
 // remediate deletes one candidate's Machine, reporting in-progress →
-// done/failed. Returns false on failure (halts the pass).
-func (e *Executor) remediate(ctx context.Context, revision int, c healCandidate, now time.Time) bool {
-	e.reportHeal(revision, c.machineName, state.ActionInProgress, "deleting Machine ("+c.cause+")")
+// done/failed. It returns the heal time and false on failure (halts the
+// pass).
+//
+// The heal goes into the pool's ledger BEFORE the delete: when the ledger
+// cannot be written, nothing is deleted. When the delete fails, the entry is
+// removed again.
+func (e *Executor) remediate(ctx context.Context, revision int, c healCandidate, st *poolHealState, now time.Time) (time.Time, bool) {
+	at := now.UTC().Truncate(time.Second)
+
+	next := st.ledger.clone()
+	next.Heals = append(next.Heals, ledgerHeal{Machine: c.machineName, At: at})
+	if err := e.writeHealLedger(ctx, c.md, next, now); err != nil {
+		detail := fmt.Sprintf("refusing to heal: cannot record the heal in the annotation %s of MachineDeployment %s: %s",
+			HealLedgerAnnotation, c.pool, errDetail(err))
+		if apierrors.IsForbidden(err) {
+			detail += "; is the managed RBAC overlay (deploy/managed) applied?"
+		}
+		e.reportHealAction(revision, c.machineName, c.pool, state.ActionFailed, state.HealLedger, detail, time.Time{})
+		e.log.Warn("heal: cannot write the heal ledger; nothing deleted",
+			"machine", c.machineName, "pool", c.pool, "namespace", e.namespace, "error", err.Error())
+		return time.Time{}, false
+	}
+	st.ledger = next
+
+	e.reportHealAction(revision, c.machineName, c.pool, state.ActionInProgress, state.HealDeleting,
+		"deleting Machine ("+c.cause+")", time.Time{})
 
 	dctx, cancel := context.WithTimeout(ctx, callTimeout)
 	err := e.dyn.Resource(machines.MachineGVR).Namespace(e.namespace).Delete(dctx, c.machineName, metav1.DeleteOptions{})
 	cancel()
 	if err != nil && !apierrors.IsNotFound(err) { // already gone = converged
+		back := st.ledger.clone()
+		kept := back.Heals[:0]
+		for _, h := range back.Heals {
+			if h.Machine != c.machineName || !h.At.Equal(at) {
+				kept = append(kept, h)
+			}
+		}
+		back.Heals = kept
+		if werr := e.writeHealLedger(ctx, c.md, back, now); werr != nil {
+			e.log.Warn("heal: cannot remove the heal of a failed delete from the ledger; it keeps counting",
+				"machine", c.machineName, "pool", c.pool, "error", werr.Error())
+		} else {
+			st.ledger = back
+		}
 		detail := "delete failed: " + errDetail(err)
 		if apierrors.IsForbidden(err) {
 			detail += " — is the managed RBAC overlay (deploy/managed) applied?"
 		}
-		e.reportHeal(revision, c.machineName, state.ActionFailed, detail)
+		e.reportHealAction(revision, c.machineName, c.pool, state.ActionFailed, state.HealDeleteFailed, detail, time.Time{})
 		e.log.Warn("heal: machine delete failed",
 			"machine", c.machineName, "pool", c.pool, "namespace", e.namespace, "error", err.Error())
-		return false
+		return time.Time{}, false
 	}
 	if err == nil {
 		// Track OUR deletion for the eviction unwedge (unwedge.go): only a
 		// machine the agent itself heal-deleted is ever unwedge-eligible. A
 		// NotFound is not tracked — nothing was deleted by us just now.
-		e.healDeleted[c.machineName] = &healDeletion{node: c.node, deletedAt: now}
+		e.healDeleted[c.machineName] = &healDeletion{node: c.node, pool: c.pool, deletedAt: now, healedAt: at}
 	}
 
 	e.lastHeal[c.pool] = now
-	e.reportHeal(revision, c.machineName, state.ActionDone,
-		fmt.Sprintf("deleted Machine (%s); machine-controller/MachineSet recreates it with the cluster's own credentials", c.cause))
+	e.reportHealAction(revision, c.machineName, c.pool, state.ActionDone, state.HealReplaced,
+		fmt.Sprintf("deleted Machine (%s); machine-controller/MachineSet recreates it with the cluster's own credentials", c.cause), at)
 	e.log.Info("heal: machine remediated",
 		"machine", c.machineName, "pool", c.pool, "namespace", e.namespace, "cause", c.cause)
-	return true
+	return at, true
 }
 
 // lastHealTime returns the pool's last remediation time, never earlier than
@@ -602,13 +961,24 @@ func (e *Executor) lastHealTime(pool string) time.Time {
 	return e.baseline
 }
 
+// reportHeal records a heal action without a reason, pool or since (the
+// stale-document refusal, which names a pool as its target).
 func (e *Executor) reportHeal(revision int, target, status, detail string) {
+	e.reportHealAction(revision, target, "", status, "", detail, time.Time{})
+}
+
+// reportHealAction records a heal action with its reason, its pool and, for
+// an event, the start of that event.
+func (e *Executor) reportHealAction(revision int, target, pool, status, reason, detail string, since time.Time) {
 	e.store.Upsert(state.Action{
 		Type:     state.ActionHeal,
 		Target:   target,
 		Status:   status,
 		Detail:   detail,
 		Revision: revision,
+		Reason:   reason,
+		Pool:     pool,
+		Since:    sinceText(since),
 	})
 }
 

@@ -64,8 +64,10 @@ exactly four things to the `kubehz-live-agent` ServiceAccount:
 1. **MachineDeployment patch** (namespaced Role, kube-system):
    `list,patch` on `machinedeployments.cluster.k8s.io` (KubeOne's
    machine-controller API group — **not** `cluster.x-k8s.io`). Patch covers
-   the two fields the executors edit: `spec.replicas` (P3 scaling) and
-   `spec.template.spec.versions.kubelet` (P6 worker rolls).
+   the two spec fields the executors edit: `spec.replicas` (P3 scaling) and
+   `spec.template.spec.versions.kubelet` (P6 worker rolls), and one
+   annotation, `kubehz.dev/heal-ledger` (the P5 healing state; metadata, so
+   it starts no roll).
 2. **Machine list + delete** (same Role): the list feeds `machineIssues[]`
    and the P5/P6 loops; **delete is the P5 self-healing permission** — loudly
    documented in the file, removable independently (healing then fails

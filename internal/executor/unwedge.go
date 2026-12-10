@@ -67,7 +67,9 @@ const maxUnwedgePods = 100
 // it; unwedgePass consumes and prunes it).
 type healDeletion struct {
 	node      string    // node name at remediation time ("" = joinless: nothing to unwedge)
+	pool      string    // the owning pool (the Pool of the heal report)
 	deletedAt time.Time // when OUR delete was accepted
+	healedAt  time.Time // the ledger heal time (the Since of the heal report)
 	attempted bool      // one unwedge attempt per machine, ever
 }
 
@@ -193,7 +195,7 @@ func (e *Executor) unwedgeOne(ctx context.Context, revision int, machineName str
 			detail := fmt.Sprintf(
 				"deleted Machine; eviction unwedge forbidden after %s (pods delete RBAC missing — deploy/managed unwedge ClusterRole); teardown may stay stuck",
 				now.Sub(tr.deletedAt).Truncate(time.Second))
-			e.reportHeal(revision, machineName, state.ActionDone, detail)
+			e.reportHealAction(revision, machineName, tr.pool, state.ActionDone, state.HealReplaced, detail, tr.healedAt)
 			e.log.Warn("heal: eviction unwedge forbidden — is the deploy/managed pods-delete ClusterRole applied?",
 				"machine", machineName, "node", tr.node, "error", err.Error())
 			return
@@ -210,7 +212,7 @@ func (e *Executor) unwedgeOne(ctx context.Context, revision int, machineName str
 	if failed > 0 {
 		detail += fmt.Sprintf(" (%d failed)", failed)
 	}
-	e.reportHeal(revision, machineName, state.ActionDone, detail)
+	e.reportHealAction(revision, machineName, tr.pool, state.ActionDone, state.HealReplaced, detail, tr.healedAt)
 	e.log.Info("heal: eviction unwedged",
 		"machine", machineName, "node", tr.node,
 		"podsForceDeleted", deleted, "podsFailed", failed,

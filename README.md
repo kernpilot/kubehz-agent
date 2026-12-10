@@ -394,20 +394,53 @@ How they work, truthfully:
    refusal-biased, all unit-tested):
    - **Never control-plane**: node role labels, machine labels, and the same
      CP-MD heuristic scaling uses.
-   - A **storm brake**: more unhealthy than `maxUnhealthy` deletes *nothing* and
-     reports every candidate `failed`. The detail says "unhealthy count N
-     exceeds maxUnhealthy M" and "refusing (possible outage)".
-   - At most `maxUnhealthy` disruptions in flight (any already-deleting machine
-     counts).
+   - A **storm brake, per pool**: more unhealthy nodes in a pool than
+     `maxUnhealthy` deletes *nothing* in that pool and reports every candidate
+     of it `failed` (reason `storm-brake`). The detail says "unhealthy count N
+     in pool P exceeds maxUnhealthy M" and "refusing (possible outage)".
+   - At most `maxUnhealthy` disruptions of a pool in flight (any machine of
+     the pool that is already deleting counts).
    - A per-pool `cooldownSeconds`, **never below 5 minutes** whatever the
      document says, with the agent's start time as baseline. **Restart = fresh
      cooldown**: a crash-looping agent can never become a machine-delete loop.
-   - The agent refuses autoscaler-owned pools and unowned machines.
+     Each further heal of the pool inside 6 hours **doubles the wait** (the
+     backoff), up to 6 hours.
+   - **Hourly budgets**, agent constants that no document can raise: at most
+     2 heals per pool and 4 per cluster in one hour. Then healing pauses
+     (reason `budget` or `cluster-budget`) until the hour is over.
+   - **A replacement that does not join freezes its pool.** The agent does not
+     delete it and buy another server. Nothing in the pool is deleted until
+     every machine of it serves again, or until you remove the heal ledger
+     (see below). Reason `frozen`.
+   - **A pool that rolls waits.** While a machine of the pool declares a
+     kubelet version other than the pool template's (a worker upgrade),
+     healing does not touch the pool (reason `roll`).
+   - The agent refuses autoscaler-owned pools and unowned machines. An
+     unhealthy worker node that no Machine backs (a static worker) is
+     reported (reason `static-worker`, target = the node): the agent cannot
+     replace it, so the node needs a repair by hand.
    - Healing re-evaluates every poll tick. Detection windows are floored at
      60 s agent-side.
 
+   **The heal ledger.** The pool state that must survive a restart (the
+   recent heals, a freeze, the start of a storm-brake episode) is one
+   annotation on the pool's MachineDeployment, `kubehz.dev/heal-ledger`
+   (JSON). The agent writes a heal into it *before* it deletes the Machine:
+   when the write fails, nothing is deleted. It writes the annotation only
+   when that state changes. The annotation is metadata, so it starts no
+   roll. To reset the healing state of a pool (for example, to end a freeze
+   after you fixed its cause), remove the annotation:
+   `kubectl -n kube-system annotate machinedeployment <pool> kubehz.dev/heal-ledger-`.
+   An annotation that the agent cannot read stops healing in its pool until
+   you remove it.
+
+   Every heal report carries a `reason`, the `pool` and, for an event, a
+   `since` (the start of the event, the same on every beat of it). The
+   platform keeps a record of each heal event and notifies you of a
+   replacement and of each pause.
+
    **Three bounds owe nothing to the server's numbers.** `maxUnhealthy`, the
-   cooldown and the budget all arrive in the document. One
+   cooldown and the in-flight budget all arrive in the document. One
    wrong-but-plausible number (`maxUnhealthy: 50` on a 12-machine cluster)
    satisfies every one of them:
    - **Simultaneous failure is an outage, not hardware.** When *every* node of
