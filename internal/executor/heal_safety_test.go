@@ -335,13 +335,15 @@ func TestHeal_LedgerConflictReadsTheOtherWritersState(t *testing.T) {
 	}
 }
 
-// A conflict in the middle of a pass: the end of a storm-brake episode meets
-// an edit of the MachineDeployment. The roll state and the counts of the
-// pass come from its first list, so the pass deletes nothing in the pool.
-// The next pass stores the end, and the first pass after the hold heals.
+// A conflict in the middle of a pass: the removal of a storm-brake record
+// after its hold meets an edit of the MachineDeployment. The roll state and
+// the counts of the pass come from its first list, so the pass deletes
+// nothing in the pool. The next pass removes the record and heals.
 func TestHeal_ConflictMidPassHealsNothingMoreInThePool(t *testing.T) {
 	ctx := context.Background()
-	md := withLedger(selectorMDWithReplicas("pool-a", 3), healLedger{Brake: &ledgerBrake{At: t0.Add(-30 * time.Minute)}})
+	md := withLedger(selectorMDWithReplicas("pool-a", 3), healLedger{Brake: &ledgerBrake{
+		At: t0.Add(-30 * time.Minute), Ended: t0.Add(-10 * time.Minute),
+	}})
 	md.SetResourceVersion("3")
 	dyn, nodes := threeMachinePool(md)
 	conflicted := false
@@ -376,17 +378,8 @@ func TestHeal_ConflictMidPassHealsNothingMoreInThePool(t *testing.T) {
 
 	exec.now = func() time.Time { return t0.Add(time.Minute) }
 	exec.Reconcile(ctx, doc)
-	if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.Ended.Equal(t0.Add(time.Minute)) {
-		t.Errorf("the end of the brake episode is not stored: %+v", l.Brake)
-	}
-	if !machineExists(t, dyn, "pool-a-1") {
-		t.Fatalf("pool-a-1 was healed inside the hold after the brake")
-	}
-
-	exec.now = func() time.Time { return t0.Add(6 * time.Minute) }
-	exec.Reconcile(ctx, doc)
 	if machineExists(t, dyn, "pool-a-1") {
-		t.Errorf("the first pass after the hold did not heal")
+		t.Errorf("the pass after the conflict did not heal: %+v", findAction(t, store, "pool-a-1"))
 	}
 	if l := ledgerOf(t, dyn, "pool-a"); l.Brake != nil {
 		t.Errorf("the record stayed after the hold: %+v", l.Brake)

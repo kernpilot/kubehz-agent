@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -87,6 +89,21 @@ func failMDPatches(dyn *dynamicfake.FakeDynamicClient) *bool {
 		return false, nil, nil
 	})
 	return on
+}
+
+// conflictMDPatches makes the next *n patches of a MachineDeployment meet a
+// conflict, as after an edit by another writer that leaves the heal ledger
+// as it is. The pass then reads the pool again (rereadPool).
+func conflictMDPatches(dyn *dynamicfake.FakeDynamicClient) *int {
+	n := new(int)
+	dyn.PrependReactor("patch", "machinedeployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if *n <= 0 {
+			return false, nil, nil
+		}
+		*n--
+		return true, nil, apierrors.NewConflict(mdsGR, "pool-a", errors.New("the object has been modified"))
+	})
+	return n
 }
 
 // wantHold fails the test unless a is the hold of the episode since t0 with
@@ -445,5 +462,97 @@ func TestHealLedger_BrakeEndInTheValue(t *testing.T) {
 	}
 	if back.Brake == nil || !back.Brake.At.Equal(t0) || !back.Brake.Ended.Equal(t0.Add(time.Minute)) {
 		t.Errorf("read back = %+v from %s, want the start t0 and the end t0+1m", back.Brake, raw)
+	}
+}
+
+// A BRAKE INSIDE THE HOLD WHOSE WRITE MEETS A CONFLICT: the ledger as read
+// still holds the first end. The episode goes on in this process, and its
+// second end starts a new hold. With two conflicts the write of the second
+// end meets one too, and the next pass stores the end of the pass before.
+func TestHeal_ConflictOnABrakeInsideTheHold(t *testing.T) {
+	for _, conflicts := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d conflicts", conflicts), func(t *testing.T) {
+			dyn := outagePool(nil)
+			conflicting := conflictMDPatches(dyn)
+			nodes := theOutage()
+			pass, store := newHoldRun(dyn, &nodes)
+			pass(0)
+			nodes = lastDown()
+			pass(10 * time.Minute)
+			late := t0.Add(7 * time.Minute)
+			nodes = poolNodes(map[string]time.Time{"a": t0.Add(-time.Hour), "d": late, "e": late})
+			*conflicting = conflicts
+			pass(13 * time.Minute)
+			if a := findAction(t, store, "pool-a-a"); a.Status != state.ActionFailed || a.Reason != state.HealStormBrake ||
+				a.Since != t0.Format(time.RFC3339) {
+				t.Errorf("the brake inside the hold: action = %+v, want the episode since t0", a)
+			}
+
+			nodes = lastDown()
+			pass(14 * time.Minute)
+			wantHold(t, "the second end", findAction(t, store, "pool-a-a"), "5m0s")
+			pass(15 * time.Minute)
+			wantHold(t, "after the second end", findAction(t, store, "pool-a-a"), "4m0s")
+			if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.At.Equal(t0) || !l.Brake.Ended.Equal(t0.Add(14*time.Minute)) {
+				t.Errorf("brake = %+v, want the start t0 and the second end t0+14m", l.Brake)
+			}
+			pass(18 * time.Minute)
+			wantHold(t, "inside the second hold", findAction(t, store, "pool-a-a"), "1m0s")
+			if !machineExists(t, dyn, "pool-a-a") {
+				t.Fatalf("pool-a-a was healed inside the second hold")
+			}
+			pass(19 * time.Minute)
+			wantHealed(t, "after the second hold", dyn, store)
+		})
+	}
+}
+
+// A NEW EPISODE OVER A RECORD AFTER ITS HOLD, while the writes do not store:
+// the ledger as read still holds the record of the old episode. The new
+// episode keeps its since on each pass, and its end holds the pool.
+func TestHeal_NewEpisodeOverAnOldRecordHolds(t *testing.T) {
+	faults := []struct {
+		name  string
+		start func(*dynamicfake.FakeDynamicClient) (stop func())
+	}{
+		{"a failed write", func(dyn *dynamicfake.FakeDynamicClient) func() {
+			on := failMDPatches(dyn)
+			*on = true
+			return func() { *on = false }
+		}},
+		{"a conflict", func(dyn *dynamicfake.FakeDynamicClient) func() {
+			n := conflictMDPatches(dyn)
+			*n = 1 << 20
+			return func() { *n = 0 }
+		}},
+	}
+	for _, f := range faults {
+		t.Run(f.name, func(t *testing.T) {
+			dyn := outagePool(&healLedger{Brake: &ledgerBrake{At: t0.Add(-2 * time.Hour), Ended: t0.Add(-time.Hour)}})
+			stop := f.start(dyn)
+			nodes := theOutage()
+			pass, store := newHoldRun(dyn, &nodes)
+			since := t0.Format(time.RFC3339)
+
+			pass(0)
+			if a := findAction(t, store, "pool-a-a"); a.Status != state.ActionFailed || a.Reason != state.HealStormBrake || a.Since != since {
+				t.Fatalf("at t0: action = %+v, want a new episode since t0", a)
+			}
+			nodes = lastDown()
+			pass(10 * time.Minute)
+			wantHold(t, "the end of the new episode", findAction(t, store, "pool-a-a"), "5m0s")
+
+			stop()
+			pass(12 * time.Minute)
+			wantHold(t, "the stored end", findAction(t, store, "pool-a-a"), "3m0s")
+			if l := ledgerOf(t, dyn, "pool-a"); l.Brake == nil || !l.Brake.At.Equal(t0) || !l.Brake.Ended.Equal(t0.Add(10*time.Minute)) {
+				t.Errorf("brake = %+v, want the start t0 and the end t0+10m", l.Brake)
+			}
+			if !machineExists(t, dyn, "pool-a-a") {
+				t.Fatalf("pool-a-a was healed inside the hold")
+			}
+			pass(15 * time.Minute)
+			wantHealed(t, "after the hold", dyn, store)
+		})
 	}
 }
