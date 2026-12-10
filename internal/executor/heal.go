@@ -1348,13 +1348,12 @@ func budgetTimes(ledger []ledgerHeal, own []time.Time) []time.Time {
 	n := max(len(ledger), len(own))
 	out := make([]time.Time, n)
 	for i := 1; i <= n; i++ {
-		var t time.Time
-		haveOwn := i <= len(own)
-		if haveOwn {
+		var t time.Time // the zero time when the own list is shorter
+		if i <= len(own) {
 			t = own[len(own)-i]
 		}
 		if i <= len(ledger) {
-			if l := ledger[len(ledger)-i].At; !haveOwn || l.After(t) {
+			if l := ledger[len(ledger)-i].At; l.After(t) {
 				t = l
 			}
 		}

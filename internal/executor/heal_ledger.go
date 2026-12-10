@@ -228,8 +228,8 @@ type clampKey struct {
 // that start from it stay in full. Without the memory, the heal would count
 // as at now on each pass, and the since of a budget pause would move from
 // pass to pass (the api records each new since as a new event). seen
-// collects the heals of the pass, so that the caller can forget the others;
-// it can be nil.
+// collects the remembered heals of the pass, so that the caller can forget
+// the others.
 func (e *Executor) settleLedger(pool string, l *healLedger, now time.Time, seen map[clampKey]bool) {
 	for i := range l.Heals {
 		h := &l.Heals[i]
@@ -242,9 +242,7 @@ func (e *Executor) settleLedger(pool string, l *healLedger, now time.Time, seen 
 		} else {
 			continue
 		}
-		if seen != nil {
-			seen[k] = true
-		}
+		seen[k] = true
 	}
 	l.settle(now)
 }
@@ -393,7 +391,9 @@ func (e *Executor) rereadPool(ctx context.Context, st *poolHealState, now time.T
 	}
 	st.ledger, st.ledgerErr = readHealLedger(st.md)
 	if st.ledger != nil {
-		e.settleLedger(name, st.ledger, now, nil)
+		// The heals that this read remembers stay until the next pass reads
+		// the pools again (poolHealStates).
+		e.settleLedger(name, st.ledger, now, make(map[clampKey]bool))
 	}
 }
 
