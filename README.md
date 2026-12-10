@@ -652,11 +652,13 @@ cannot.
 ### How the agent is updated
 
 There is no self-update and no auto-pull: the agent runs the digest its
-manifest pins until the manifest changes. To move to a newer version, apply
-the newer `install.yaml` / `install-managed.yaml` (or re-apply `deploy/`
-after bumping the digest in `deploy/base/deployment.yaml`). On a lok8s
-cluster, re-run `lo kubehz deploy` after lok8s re-vendors `deploy/`
-(`internal/kubehz/manifests/live-agent/`, digest-pinned). Rolling back is
+manifest pins until the manifest changes. On a lok8s cluster, update only
+with `lo kubehz deploy`, after lok8s re-vendors `deploy/`
+(`internal/kubehz/manifests/live-agent/`, digest-pinned): an apply of a newer
+`install.yaml` there puts the placeholders of the API URL and the cluster id
+back (deploy/README.md). Without lok8s, apply the newer `install.yaml` /
+`install-managed.yaml` (or re-apply `deploy/` after bumping the digest in
+`deploy/base/deployment.yaml`). Rolling back is
 the same step with the previous digest. Nothing on the platform side can
 change which agent image runs in a customer's cluster.
 
