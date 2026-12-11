@@ -1,11 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # ── Build stage ──────────────────────────────────────────────────────────────
-# Pinned by digest (supply chain): golang:1.26.11-bookworm, verified against
-# Docker Hub on 2026-11-11. Update the tag AND the digest together, and keep
-# both in lockstep with go.mod's `toolchain` and the workflows' GO_VERSION —
-# older toolchains carry reachable stdlib advisories (see go.mod).
-FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
+# Pinned by digest (supply chain): golang:1.27.5-bookworm, verified against
+# Docker Hub on 2026-12-11. Update the tag AND the digest together. This stage
+# builds the shipped binary with the newest 1.27 patch; go.mod's `toolchain`
+# and the workflows' GO_VERSION stay on the newest 1.26 patch, because the CI
+# lint does not read go 1.27 yet. When an advisory names a Go release, move
+# both lines to the fixed patch (go1.26.12 and go1.27.5 fix GO-2026-7038,
+# GO-2026-7049, GO-2026-7051 and GO-2026-7052).
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS build
 
 WORKDIR /src
 
