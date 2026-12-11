@@ -24,6 +24,15 @@
 //     it is replaced. The hold reports the episode (same reason, same since),
 //     and the ledger keeps its end, so a restart keeps the rest of the hold.
 //     A brake inside the hold continues the episode (see updateBrake).
+//   - WAIT AFTER A RECOVERY, cluster-wide: the storm brake does not always
+//     engage in an outage (a pool of one machine never brakes, and the first
+//     machine can serve again before the brake sees all of them). So a
+//     machine that does not serve also waits while another worker node of
+//     the cluster serves again after it: a node that existed before the
+//     machine stopped serving, and whose Ready condition turned True after
+//     that, less than unhealthyAfter ago. The wait ends unhealthyAfter after
+//     the latest such recovery, and the report names that node (see
+//     recoveryHold).
 //   - CONCURRENCY BUDGET, per pool: at most maxUnhealthy disruptions in
 //     flight in a pool; ANY machine of the pool that is already deleting
 //     (ours, a scale-down, a P6 roll replacement) counts against the budget.
@@ -246,6 +255,10 @@ type healCandidate struct {
 	node        string                     // node name ("" = never joined)
 	cause       string                     // human cause for the action detail
 	created     time.Time                  // the Machine's creationTimestamp
+	// since: the time from which the machine does not serve. For a node
+	// that is not Ready, the transition time of its Ready condition. For a
+	// machine whose node never joined, the creation of the machine.
+	since time.Time
 }
 
 // poolHealState is what one pass knows about one pool (one
@@ -347,8 +360,12 @@ type healPassInput struct {
 	// its place in that order (insertHealSorted).
 	clusterHeals []ledgerHeal
 	// unhealthyAfter: the floored detection window, also the length of the
-	// hold after a storm-brake episode (brakeHold).
+	// hold after a storm-brake episode (brakeHold) and of the wait after a
+	// recovery (recoveryHold).
 	unhealthyAfter time.Duration
+	// recoveries: the worker nodes of the cluster that serve again since
+	// less than unhealthyAfter (recentRecoveries).
+	recoveries []nodeRecovery
 }
 
 // healDecision is the outcome of decideHeal for one candidate: act, or a
@@ -452,7 +469,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 	var cands []healCandidate
 	var statics []staticWorker
 	seen := make(map[string]bool)
-	add := func(m *unstructured.Unstructured, node, cause string) {
+	add := func(m *unstructured.Unstructured, node, cause string, since time.Time) {
 		name := m.GetName()
 		if name == "" || seen[name] {
 			return
@@ -461,7 +478,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 		pool, md := resolver.PoolFor(m)
 		cands = append(cands, healCandidate{
 			machineName: name, pool: pool, md: md, node: node, cause: cause,
-			created: m.GetCreationTimestamp().Time,
+			created: m.GetCreationTimestamp().Time, since: since,
 		})
 	}
 
@@ -480,7 +497,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 			continue
 		}
 		add(m, "", fmt.Sprintf("no node joined within %s of creation (nodeStartupTimeout %s)",
-			age.Truncate(time.Second), startupTimeout))
+			age.Truncate(time.Second), startupTimeout), m.GetCreationTimestamp().Time)
 	}
 
 	// (b) Nodes continuously NotReady/Unknown beyond the unhealthy window.
@@ -510,7 +527,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 			continue
 		}
 		add(m, node.Name, fmt.Sprintf("node %s %s for %s (unhealthyAfter %s)",
-			node.Name, readyStateText(status), now.Sub(since).Truncate(time.Second), unhealthyAfter))
+			node.Name, readyStateText(status), now.Sub(since).Truncate(time.Second), unhealthyAfter), since)
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].machineName < cands[j].machineName })
 	sort.Slice(statics, func(i, j int) bool { return statics[i].node < statics[j].node })
@@ -548,6 +565,7 @@ func (e *Executor) healPass(ctx context.Context, doc *desired.Doc) {
 		bounds:         e.localBoundsFor(cands, census),
 		clusterHeals:   clusterHealsWithin(pools, now),
 		unhealthyAfter: unhealthyAfter,
+		recoveries:     recentRecoveries(nodes, now, unhealthyAfter),
 	}
 
 	halted := false
@@ -1059,6 +1077,7 @@ func (e *Executor) decideHeal(c healCandidate, st *poolHealState, in *healPassIn
 		return healDecision{status: state.ActionPending, reason: reason, detail: detail, since: since}
 	}
 	none := time.Time{}
+	rec, recWait, recovering := recoveryHold(c, in.recoveries, in.now, in.unhealthyAfter)
 
 	switch {
 	case c.md == nil || st == nil:
@@ -1098,6 +1117,10 @@ func (e *Executor) decideHeal(c healCandidate, st *poolHealState, in *healPassIn
 		return refuse(state.HealOutage, in.bounds.refuseEverything, none)
 	case in.bounds.refusePool[c.pool] != "":
 		return refuse(state.HealOutage, in.bounds.refusePool[c.pool], none)
+	case recovering:
+		return wait(state.HealOutage,
+			fmt.Sprintf("waiting: next remediation allowed in %s. Node %s serves again since %s, after this machine stopped serving. After an outage the machines serve again one by one, so the wait is unhealthyAfter (%s)",
+				recWait.Truncate(time.Second), rec.node, sinceText(rec.at), in.unhealthyAfter), none)
 	case st.changed:
 		return wait(state.HealLedger,
 			fmt.Sprintf("waiting: MachineDeployment %s changed during this pass (another agent replica or an edit); the next pass decides again",
@@ -1336,6 +1359,85 @@ func withinWindow(times []time.Time) bool {
 		}
 	}
 	return last.Sub(first) <= simultaneousFailureWindow
+}
+
+// nodeRecovery is a worker node whose Ready condition turned True at at.
+// created is the creation time of the Node.
+type nodeRecovery struct {
+	node    string
+	at      time.Time
+	created time.Time
+}
+
+// recentRecoveries returns the worker nodes of the cluster whose Ready
+// condition turned True less than window before now, sorted by name. The
+// kubelet writes that time with its own clock, so a time after now counts
+// too, but only less than window after now: a node whose clock is far ahead
+// does not hold healing back for the time of its error.
+//
+// Every node that is not a control-plane node counts, a static worker and
+// the node of a deleting machine too. This is the safe direction: one more
+// node can only make a machine wait.
+func recentRecoveries(nodes []*corev1.Node, now time.Time, window time.Duration) []nodeRecovery {
+	var out []nodeRecovery
+	for _, node := range nodes {
+		if node == nil || isControlPlaneNode(node) {
+			continue
+		}
+		// A Ready node without a transition time is far outside the window.
+		status, at := nodeReadyCondition(node)
+		if status != corev1.ConditionTrue {
+			continue
+		}
+		if d := now.Sub(at); d >= window || d <= -window {
+			continue
+		}
+		out = append(out, nodeRecovery{node: node.Name, at: at, created: node.GetCreationTimestamp().Time})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].node < out[j].node })
+	return out
+}
+
+// recoveryHold returns the recovery that makes candidate c wait, and the
+// rest of the wait.
+//
+// THE RULE. After an outage the machines serve again one by one. The storm
+// brake does not always engage before the first of them is back: it counts
+// only candidates (a node becomes one unhealthyAfter after its failure), and
+// a pool with no more machines than maxUnhealthy never brakes, a pool of one
+// machine included. The rules of localBoundsFor end as soon as one node of
+// the pool (or of the cluster) is Ready again. So without this rule the
+// last machine of an outage can be deleted while it is about to serve
+// again.
+//
+// A recovery makes c wait when the node existed before c stopped serving
+// (created before c.since) and turned Ready after that (at after c.since).
+// Then the node did not serve at some time while c did not serve either:
+// the evidence of an outage that the census no longer shows. A Node that
+// was created after c stopped serving (a new machine, a replacement) is no
+// recovery. A Node that was created before and joins only after it counts:
+// that costs one wait, and the rule stays simple. A machine that never
+// joined has its creation as its since, so a node that served again after
+// the machine was created makes it wait too.
+//
+// The wait ends unhealthyAfter after the latest such recovery: the last
+// machine of an outage gets the same time as a new failure. The times come
+// from the Nodes, so a restart keeps the wait. The wait has no overall
+// limit: a node that serves again and again (more often than once in
+// unhealthyAfter) holds the machine back, and the report names that node.
+func recoveryHold(c healCandidate, recs []nodeRecovery, now time.Time, window time.Duration) (nodeRecovery, time.Duration, bool) {
+	// recs is sorted by name, so of two recoveries at the same time the
+	// first name wins.
+	var last nodeRecovery
+	for _, r := range recs {
+		if r.created.Before(c.since) && r.at.After(c.since) && r.at.After(last.at) {
+			last = r
+		}
+	}
+	if last.at.IsZero() {
+		return nodeRecovery{}, 0, false
+	}
+	return last, last.at.Add(window).Sub(now), true
 }
 
 // sortedKeys returns a map's keys in a deterministic order (log and report
