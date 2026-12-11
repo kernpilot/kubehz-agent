@@ -404,6 +404,18 @@ How they work, truthfully:
      hold reports the episode as `pending` (reason `storm-brake`, the same
      since). The heal ledger keeps the end, so a restart keeps the rest of
      the hold. A brake inside the hold continues the episode.
+   - A **wait after a recovery, cluster-wide**: the brake does not always
+     engage in an outage. A pool of one machine never brakes, and the first
+     machine of a pool can serve again before the brake sees all of them.
+     So a machine that does not serve also waits while another worker node
+     of the cluster serves again after it: a node that existed before the
+     machine stopped serving, and whose Ready condition turned True after
+     that, less than `unhealthyAfterSeconds` ago. The wait ends
+     `unhealthyAfterSeconds` after the latest such recovery. It reports
+     `pending` (reason `outage`), and the detail names that node. The times
+     come from the Nodes, so a restart keeps the wait. The wait has no
+     overall limit: a node that serves again and again holds healing back,
+     and the report names it.
    - At most `maxUnhealthy` disruptions of a pool in flight (any machine of
      the pool that is already deleting counts).
    - A per-pool `cooldownSeconds`, **never below 5 minutes** whatever the
