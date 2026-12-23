@@ -200,7 +200,7 @@ jobs:
             --predicate kubehz-agent.spdx.json \
             "ghcr.io/kernpilot/kubehz-agent@${{ steps.build.outputs.digest }}"
 
-      # ── Internal mirror: Harbor (docker.kubehz.in.net) for our own dogfooding
+      # ── Internal mirror: our Harbor (its host is the HARBOR_REGISTRY secret), for our own dogfooding
       #    pulls. Copied BY DIGEST — imagetools re-pushes the index that was
       #    already built and signed, so the bytes and the digest are identical
       #    and nothing is rebuilt.
@@ -213,18 +213,19 @@ jobs:
       - name: Mirror to the internal Harbor (best effort)
         continue-on-error: true
         env:
+          HARBOR_REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
-          if [ -z "${HARBOR_USERNAME}" ] || [ -z "${HARBOR_PASSWORD}" ]; then
+          if [ -z "${HARBOR_REGISTRY}" ] || [ -z "${HARBOR_USERNAME}" ] || [ -z "${HARBOR_PASSWORD}" ]; then
             echo "no Harbor credentials configured — skipping the internal mirror"
             exit 0
           fi
-          echo "${HARBOR_PASSWORD}" | docker login docker.kubehz.in.net \
+          echo "${HARBOR_PASSWORD}" | docker login "${HARBOR_REGISTRY}" \
             -u "${HARBOR_USERNAME}" --password-stdin
           docker buildx imagetools create \
-            --tag "docker.kubehz.in.net/kubehz-builds/kubehz-agent:${GITHUB_SHA}" \
-            --tag "docker.kubehz.in.net/kubehz-builds/kubehz-agent:main" \
+            --tag "${HARBOR_REGISTRY}/kubehz-builds/kubehz-agent:${GITHUB_SHA}" \
+            --tag "${HARBOR_REGISTRY}/kubehz-builds/kubehz-agent:main" \
             "ghcr.io/kernpilot/kubehz-agent@${DIGEST}"
