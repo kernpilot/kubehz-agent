@@ -2,8 +2,8 @@ name: Release
 
 # Cuts the PUBLIC, verifiable customer artifact for a `vX.Y.Z` git tag.
 #
-# ci.yaml stays the CONTINUOUS lane: it builds the moving `main` image and the
-# internal Harbor mirror on every push to main. It deliberately no longer runs
+# ci.yaml stays the CONTINUOUS lane: it builds the moving `main` image on every
+# push to main. It deliberately no longer runs
 # on tags — a tag is this workflow's, and two workflows building the same tag
 # would produce two DIFFERENT digests for one version (a build is not
 # bit-reproducible), leaving the `vX.Y.Z` registry tag pointing at whichever
@@ -13,10 +13,8 @@ name: Release
 # GHCR package, distroless/static base, cosign-signed, SBOM attached, tags
 # pinned by digest in the manifests"):
 #
-#   1. GHCR ONLY on the critical path. The customer image must never depend on
-#      the private, IP-allowlisted Harbor being reachable from a GitHub runner.
-#      Harbor is mirrored LAST, by digest, and its failure cannot fail a
-#      release (see the mirror step).
+#   1. One registry. The workflow publishes the image to GHCR only, so a
+#      release depends on no other registry.
 #   2. A VERIFY gate. Signing that is never verified is a ritual: after signing
 #      we run the exact `cosign verify` / `cosign verify-attestation` commands
 #      the README hands to customers. If a customer could not verify the image,
@@ -55,8 +53,8 @@ permissions:
 
 env:
   GO_VERSION: "1.26.12"
-  # The canonical, anonymously-pullable customer image (spec §1.5). Harbor is
-  # only ever a mirror of what this produces.
+  # The canonical, anonymously-pullable customer image (spec §1.5), on the
+  # only registry that this workflow publishes to.
   IMAGE: ghcr.io/kernpilot/kubehz-agent
 
 jobs:
@@ -327,33 +325,3 @@ jobs:
           gh release upload "${VERSION}" \
             install.yaml install-managed.yaml kubehz-agent.spdx.json digest.txt SHA256SUMS \
             --clobber
-
-      # ── Internal mirror (never on the customer's critical path) ──────────
-      # Harbor is IP-allowlisted and may simply be unreachable from a GitHub
-      # runner. It is copied BY DIGEST (imagetools re-pushes the existing index
-      # rather than rebuilding, so the bytes and the digest are identical), it
-      # runs AFTER the release is published, and `continue-on-error` means a
-      # dogfood-mirror outage can never fail a customer release. Re-run the
-      # workflow, or mirror by hand, when Harbor is back.
-      - name: Mirror to the internal Harbor (best effort)
-        continue-on-error: true
-        env:
-          HARBOR_REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
-          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
-          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-          VERSION: ${{ steps.cfg.outputs.version }}
-        run: |
-          set -euo pipefail
-          # Guarded in the script, not in `if:` — a step's own `env:` is not
-          # visible to its own `if:` expression, so the credential check has to
-          # happen here.
-          if [ -z "${HARBOR_REGISTRY}" ] || [ -z "${HARBOR_USERNAME}" ] || [ -z "${HARBOR_PASSWORD}" ]; then
-            echo "no Harbor credentials configured — skipping the internal mirror"
-            exit 0
-          fi
-          echo "${HARBOR_PASSWORD}" | docker login "${HARBOR_REGISTRY}" \
-            -u "${HARBOR_USERNAME}" --password-stdin
-          docker buildx imagetools create \
-            --tag "${HARBOR_REGISTRY}/kubehz-builds/kubehz-agent:${VERSION}" \
-            "${IMAGE}@${DIGEST}"
