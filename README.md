@@ -694,7 +694,7 @@ Versions are verified against their registries before pinning, never guessed
 
 `ci.yaml` is the continuous lane. Every push to `main` runs
 `gofmt`/`vet`/`golangci-lint`/`go test -race`/`govulncheck`, then builds the
-moving `main` image and its copy in the internal mirror.
+moving `main` image.
 
 `dep-scan.yml` runs `osv-scanner` each day on `main`: a new advisory shows without
 a commit. It matches offline against a downloaded archive of advisories, so it
@@ -711,7 +711,7 @@ What a release publishes:
 
 | Requirement | How it ships |
 |---|---|
-| **Public** image | `ghcr.io/kernpilot/kubehz-agent`, anonymously pullable. GHCR is the only registry on the critical path; the internal mirror is copied afterwards and cannot fail a release. |
+| **Public** image | `ghcr.io/kernpilot/kubehz-agent`, anonymously pullable. GHCR is the only registry that the workflows publish to. |
 | **Multi-arch** | `linux/amd64` + `linux/arm64`. A step reads the published index back and fails the release if either platform is missing. |
 | **Distroless/static base** | `gcr.io/distroless/static-debian12:nonroot`, itself pinned by digest in the `Dockerfile`. |
 | **cosign-signed** | Keyless, through the Actions OIDC identity. No long-lived key exists. |
@@ -758,11 +758,6 @@ and the digest in the two override examples (`deploy/kustomization.yaml`,
 Check that `kubectl kustomize deploy/` and `deploy/managed/` render the image of
 `install.yaml` and `install-managed.yaml`. The tag itself keeps the older image,
 because the release run makes the new digest from the tag.
-
-The internal mirror step needs the `HARBOR_USERNAME` / `HARBOR_PASSWORD`
-repository secrets. Without them it prints a line and skips. The mirror is
-private and only a convenience, so its absence must never hold up a customer
-release.
 
 ## Follow-ups
 
