@@ -52,7 +52,7 @@ permissions:
   contents: read
 
 env:
-  GO_VERSION: "1.26.12"
+  GO_VERSION: "1.27.5"
   # The canonical, anonymously-pullable customer image (spec §1.5), on the
   # only registry that this workflow publishes to.
   IMAGE: ghcr.io/kernpilot/kubehz-agent
